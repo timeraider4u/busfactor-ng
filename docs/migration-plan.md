@@ -180,30 +180,81 @@ Step 1 is already shown to be feasible: a 40-line Python check reproduces `files
 
 ## Milestones
 
-Each phase ends with something runnable; the old podman setup stays untouched as the reference.
+Each phase ends with something runnable; the old podman setup stays untouched as the reference. Tick a step when it is done, and a milestone when all its steps are.
 
 ### v1.0: CLI with HTML reports, old numbers exactly
 
-1. **M0 Skeleton**: Cargo workspace, a local check script (scripts/check.sh, no hosted CI) running `cargo test`, `clippy`, `fmt`, and a wasm32 build check of `busfactor-rs-core` so it stays free of native dependencies.
-2. **M1 Metric core**: History model, the four strategies, thresholds, aggregation levels, Python 2.7 rounding, compat flags with the legacy expansion of duplicates, Gitana repo\_data.json to History adapter, old JSON writer. Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
-3. **M2 Git extraction from a local repo**: gix walk for one ref, renames, deletions, all branches and tags in the clone with the refs of each change, raw identities and .mailmap text (D19); confirm that Gitana's alias matching needs only names and emails. Done when validation step 2 passes for busfactor and pytest.
-4. **M3 End-to-end CLI**: clone with `--depth`, `.env` configuration, progress output. Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.
-5. **M4 HTML report**: one self-contained file with plain SVG; its views are plain JS modules that take result data, so v2 reuses them. Done when every number in the report matches the JSON output. Release v1.0.
+- [x] **M0 Skeleton**
+    - [x] Cargo workspace with the core, git and cli crates
+    - [x] Local check script (scripts/check.sh, no hosted CI) running `cargo test`, `clippy` and `fmt`
+    - [x] wasm32 build check of `busfactor-rs-core`, so it stays free of native dependencies
+- [ ] **M1 Metric core**
+
+    Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
+
+    - [ ] History model
+    - [ ] The four strategies
+    - [ ] Thresholds
+    - [ ] Aggregation levels
+    - [ ] Python 2.7 rounding
+    - [ ] Compat flags with the legacy expansion of duplicates
+    - [ ] Gitana repo\_data.json to History adapter
+    - [ ] Old JSON writer
+- [ ] **M2 Git extraction from a local repo**
+
+    Done when validation step 2 passes for busfactor and pytest.
+
+    - [ ] gix walk for one ref, renames, deletions
+    - [ ] All branches and tags in the clone, with the refs of each change
+    - [ ] Raw identities and .mailmap text (D19)
+    - [ ] Confirm that Gitana's alias matching needs only names and emails
+- [ ] **M3 End-to-end CLI**
+
+    Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.
+
+    - [ ] Clone with `--depth`
+    - [ ] `.env` configuration
+    - [ ] Progress output
+- [ ] **M4 HTML report**
+
+    Done when every number in the report matches the JSON output. Release v1.0.
+
+    - [ ] One self-contained file with plain SVG
+    - [ ] Views as plain JS modules that take result data, so v2 reuses them
 
 ### v1.1: fixed mode
 
-6. **M5 Fixed mode**: `--mode fixed` with the corrections listed under findings and one ref per run (HEAD by default, or a named ref); old-versus-new evaluation and speed numbers (validation steps 3 and 4). Open question: keep Python 2.7 rounding in fixed mode, or switch to plain decimal rounding.
+- [ ] **M5 Fixed mode**
+    - [ ] `--mode fixed` with the corrections listed under findings
+    - [ ] One ref per run: HEAD by default, or a named ref
+    - [ ] Old-versus-new evaluation (validation step 3)
+    - [ ] Speed numbers (validation step 4)
+    - [ ] Open question: keep Python 2.7 rounding in fixed mode, or switch to plain decimal rounding
 
 ### v2: local web server
 
-7. **M6 WebAssembly and history file**: `busfactor-rs-wasm` bindings and a versioned history file export. Done when the core in a browser gives the same numbers as natively. Open question: the history file format (JSON, compressed JSON or a binary format).
-8. **M7 serve**: localhost only with a token in the URL, opens the default browser, loads a history file, recomputes live when X, Y or the metric change.
-9. **M8 Analyze from the page**: enter a path or URL; the server clones and extracts with progress shown and caches histories.
-10. **M9 Container image** (optional).
+- [ ] **M6 WebAssembly and history file**
+
+    Done when the core in a browser gives the same numbers as natively.
+
+    - [ ] `busfactor-rs-wasm` bindings
+    - [ ] Versioned history file export
+    - [ ] Open question: the history file format (JSON, compressed JSON or a binary format)
+- [ ] **M7 serve**
+    - [ ] Localhost only, with a token in the URL
+    - [ ] Opens the default browser and loads a history file
+    - [ ] Recomputes live when X, Y or the metric change
+- [ ] **M8 Analyze from the page**
+    - [ ] Enter a path or URL
+    - [ ] The server clones and extracts with progress shown
+    - [ ] Caches histories
+- [ ] **M9 Container image** (optional)
 
 ### v3 (optional)
 
-- Line-level detail (D6), filters (D9), a new versioned output format (D8).
+- [ ] Line-level detail (D6)
+- [ ] Filters (D9)
+- [ ] A new versioned output format (D8)
 
 ## Sources
 

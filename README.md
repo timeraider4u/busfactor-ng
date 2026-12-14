@@ -3,6 +3,15 @@ Modernize https://github.com/SOM-Research/busfactor
 
 The Rust rewrite (`busfactor-rs`) follows the [migration plan](./docs/migration-plan.md).
 
+## Old tools
+Checked out next to the code for reference (git-ignored, clone them yourself):
+
+| Directory | Repository | Used for |
+| --- | --- | --- |
+| `busfactor/` | https://github.com/SOM-Research/busfactor | the metric (`bus_factor_metric.py`), GUI and viewer |
+| `Gitana/` | https://github.com/valeriocos/Gitana | git import into MySQL and the `repo_data.json` export |
+| `busfactor_demo/` | https://github.com/atlanmod/busfactor_demo | older demo with evaluation results |
+
 ## Build busfactor-rs
 Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
 toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
