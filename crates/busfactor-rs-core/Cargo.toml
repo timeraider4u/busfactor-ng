@@ -1,0 +1,15 @@
+[package]
+name = "busfactor-rs-core"
+description = "Bus factor metric core: pure Rust, no I/O, WebAssembly-safe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Keep this crate free of native-only dependencies: CI builds it for
+# wasm32-unknown-unknown.
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "busfactor-rs-git"
+description = "Reads git history into a busfactor-rs-core History (native only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -3,6 +3,20 @@ Modernize https://github.com/SOM-Research/busfactor
 
 The Rust rewrite (`busfactor-rs`) follows the [migration plan](./docs/migration-plan.md).
 
+## Build busfactor-rs
+Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
+toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
+```bash
+cargo build --release          # binary: target/release/busfactor-rs
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo build -p busfactor-rs-core --target wasm32-unknown-unknown
+```
+
+Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
+WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
+`busfactor-rs-cli` (the `busfactor-rs` binary).
+
 ## How-to run old busfactor GUI tool inside podman (on Linux Mint)
 Running the old `python 2.7` GUI tool from https://github.com/SOM-Research/busfactor.git
 ```bash

@@ -1,0 +1,21 @@
+[package]
+name = "busfactor-rs-cli"
+description = "Bus factor analysis of git repositories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "busfactor-rs"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+
+[lints]
+workspace = true
