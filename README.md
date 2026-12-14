@@ -8,10 +8,10 @@ Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
 toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
 ```bash
 cargo build --release          # binary: target/release/busfactor-rs
-cargo test --workspace
-cargo clippy --workspace --all-targets
-cargo build -p busfactor-rs-core --target wasm32-unknown-unknown
+./scripts/check.sh             # fmt, clippy, tests, wasm32 build of the core
 ```
+
+There is no hosted CI: run `./scripts/check.sh` before every commit.
 
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
 WebAssembly-safe), `busfactor-rs-git` (git history extraction) and

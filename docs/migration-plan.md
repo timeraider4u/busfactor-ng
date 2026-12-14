@@ -184,7 +184,7 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 
 ### v1.0: CLI with HTML reports, old numbers exactly
 
-1. **M0 Skeleton**: Cargo workspace, CI with `cargo test`, `clippy`, `fmt`, and a wasm32 build check of `busfactor-rs-core` so it stays free of native dependencies.
+1. **M0 Skeleton**: Cargo workspace, a local check script (scripts/check.sh, no hosted CI) running `cargo test`, `clippy`, `fmt`, and a wasm32 build check of `busfactor-rs-core` so it stays free of native dependencies.
 2. **M1 Metric core**: History model, the four strategies, thresholds, aggregation levels, Python 2.7 rounding, compat flags with the legacy expansion of duplicates, Gitana repo\_data.json to History adapter, old JSON writer. Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
 3. **M2 Git extraction from a local repo**: gix walk for one ref, renames, deletions, all branches and tags in the clone with the refs of each change, raw identities and .mailmap text (D19); confirm that Gitana's alias matching needs only names and emails. Done when validation step 2 passes for busfactor and pytest.
 4. **M3 End-to-end CLI**: clone with `--depth`, `.env` configuration, progress output. Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.
