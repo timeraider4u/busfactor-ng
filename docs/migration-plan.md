@@ -171,7 +171,7 @@ Line histories (`imara-diff`) and path filters (`globset`) come back only if v3 
 
 Parity is proven in two separate steps, so a difference can always be traced to either the metric or the extraction.
 
-1. **Metric parity.** `busfactor-rs compute --legacy-json output/<run>/repo_data.json` reads Gitana's file and must reproduce that run's six JSON files: same members, percentages equal after Python 2.7 rounding, order ignored among ties. This covers busfactor, django and the four pytest runs, with no git involved. These files become `insta` snapshot tests.
+1. **Metric parity.** `busfactor-rs compute --legacy-json output/<run>/repo_data.json` reads Gitana's file and must reproduce that run's six JSON files: same members, percentages equal after Python 2.7 rounding, order ignored among ties. This covers busfactor, django and the four pytest runs, with no git involved. A parity test compares against the baseline files directly: the busfactor run is committed as a fixture, the other runs are checked when present locally.
 2. **Extraction parity.** For the same repo, ref and depth, the gix extractor in `--mode legacy` mode must produce the same file set and, per file, the same change list as Gitana's export, duplicates per reference included. Differences go into a short, explained list (for example rename detection thresholds).
 3. **Fixed mode.** In v1.1, run fixed mode on the same repos and document every number that changes, with the finding that causes it. This is the evaluation material for "old versus new".
 4. **Speed.** Record wall time per repo against the podman pipeline (pytest: about 15–20 minutes today).
@@ -188,18 +188,18 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Cargo workspace with the core, git and cli crates
     - [x] Local check script (scripts/check.sh, no hosted CI) running `cargo test`, `clippy` and `fmt`
     - [x] wasm32 build check of `busfactor-rs-core`, so it stays free of native dependencies
-- [ ] **M1 Metric core**
+- [x] **M1 Metric core**
 
     Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
 
-    - [ ] History model
-    - [ ] The four strategies
-    - [ ] Thresholds
-    - [ ] Aggregation levels
-    - [ ] Python 2.7 rounding
-    - [ ] Compat flags with the legacy expansion of duplicates
-    - [ ] Gitana repo\_data.json to History adapter
-    - [ ] Old JSON writer
+    - [x] History model
+    - [x] The four strategies
+    - [x] Thresholds
+    - [x] Aggregation levels
+    - [x] Python 2.7 rounding
+    - [x] Compat flags with the legacy expansion of duplicates
+    - [x] Gitana repo\_data.json to History adapter
+    - [x] Old JSON writer
 - [ ] **M2 Git extraction from a local repo**
 
     Done when validation step 2 passes for busfactor and pytest.

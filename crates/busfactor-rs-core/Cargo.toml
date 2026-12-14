@@ -7,9 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# Keep this crate free of native-only dependencies: CI builds it for
+# Keep this crate free of native-only dependencies: scripts/check.sh builds it for
 # wasm32-unknown-unknown.
 [dependencies]
+indexmap = { version = "2.15.0", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
 
 [lints]
 workspace = true
