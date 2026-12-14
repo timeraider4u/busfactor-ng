@@ -28,6 +28,9 @@ All decisions are settled. Comment on a row to reopen one.
 | D14 | Report form | one self-contained file · folder with assets | One self-contained `.html` with data, JS and SVG embedded. It opens from disk; a page opened via `file://` cannot load separate data files. | Settled |
 | D15 | Charts | plain SVG · D3 v7 · d3-hierarchy only | Plain SVG, no chart library. | Settled |
 | D16 | License | MIT | MIT, as the repository. Keep the MIT notice of SOM-Research/busfactor in a NOTICE file or the README credits. | Settled |
+| D17 | Core layout | split by direction (compute from vs create repo\_data.json) · separate legacy and new modules plus an adapter · one core with a neutral history model and compat flags | One `busfactor-rs-core`, no I/O, wasm-safe, with four modules: `history` (files → changes, each stored once with the refs that contain it), `metric`, `compat` (one flag per legacy quirk) and `legacy` (Gitana repo\_data.json ⇄ History, old output JSON). The metric is not duplicated per mode. | Settled |
+| D18 | Choosing compat flags | --mode only · --mode plus per-flag overrides | `--mode legacy\|fixed` only. The flags stay internal; tests and the old-versus-new evaluation set them one by one in code. Per-flag overrides can be added later without breaking anything. | Settled |
+| D19 | Where identities are resolved | in the core · during extraction | In the core. History keeps raw author and committer names and emails plus the repository's `.mailmap` text; the core applies Gitana's alias matching in legacy mode and `.mailmap` in fixed mode. M2 confirms that Gitana's matching needs only names and emails. | Settled |
 
 Questions for you, which the plan cannot answer from the repository:
 
@@ -39,7 +42,7 @@ Questions for you, which the plan cannot answer from the repository:
   No extra run. The metric stays in the core, since the old GUI offers it, and is covered by unit tests on hand-built histories instead of a baseline.
 - [x] The django baseline holds only 135 of django's files (depth 500). Is a shallow file set acceptable as the reference, or should we produce one full-history baseline?
 
-  Yes, the depth-500 run is the reference. The extractor's `--compat legacy` mode must therefore reproduce the shallow file set: only files touched after the shallow boundary count.
+  Yes, the depth-500 run is the reference. The extractor's `--mode legacy` mode must therefore reproduce the shallow file set: only files touched after the shallow boundary count.
 
 ## What the old tool really does
 
@@ -112,6 +115,20 @@ One metric core serves every front end; only `busfactor-rs-git` and `busfactor-r
 
 The browser UI never touches git: the CLI's local server hands it a history file, and the core recomputes in the page. The legacy-JSON path lets the core be checked against the baselines before any git code exists.
 
+Inside the core (D17–D19), the metric computes from a neutral `History`, never from Gitana's format. Each change is stored once with the refs that contain its commit; legacy mode expands it into one copy per ref, as Gitana did. One extracted history therefore serves both modes, and v2 can switch modes live.
+
+```text
+busfactor-rs-core     (no I/O, wasm-safe)
+├── history           neutral model: files → changes (+ refs per change),
+│                     raw author/committer identities, .mailmap text
+├── metric            4 strategies, X/Y, aggregation, Py2.7 rounding
+├── compat            Compat flags; legacy expansion of duplicates,
+│                     Gitana alias matching or .mailmap
+└── legacy            Gitana repo_data.json ⇄ History; old output JSON
+busfactor-rs-git      repo → History (gix)
+busfactor-rs-cli      --mode legacy|fixed → Compat
+```
+
 ## What we drop
 
 The rewrite keeps the metric, its parameters and its output files, and drops the whole delivery stack around them.
@@ -155,7 +172,7 @@ Line histories (`imara-diff`) and path filters (`globset`) come back only if v3 
 Parity is proven in two separate steps, so a difference can always be traced to either the metric or the extraction.
 
 1. **Metric parity.** `busfactor-rs compute --legacy-json output/<run>/repo_data.json` reads Gitana's file and must reproduce that run's six JSON files: same members, percentages equal after Python 2.7 rounding, order ignored among ties. This covers busfactor, django and the four pytest runs, with no git involved. These files become `insta` snapshot tests.
-2. **Extraction parity.** For the same repo, ref and depth, the gix extractor in `--compat legacy` mode must produce the same file set and, per file, the same change list as Gitana's export, duplicates per reference included. Differences go into a short, explained list (for example rename detection thresholds).
+2. **Extraction parity.** For the same repo, ref and depth, the gix extractor in `--mode legacy` mode must produce the same file set and, per file, the same change list as Gitana's export, duplicates per reference included. Differences go into a short, explained list (for example rename detection thresholds).
 3. **Fixed mode.** In v1.1, run fixed mode on the same repos and document every number that changes, with the finding that causes it. This is the evaluation material for "old versus new".
 4. **Speed.** Record wall time per repo against the podman pipeline (pytest: about 15–20 minutes today).
 
@@ -168,18 +185,18 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 ### v1.0: CLI with HTML reports, old numbers exactly
 
 1. **M0 Skeleton**: Cargo workspace, CI with `cargo test`, `clippy`, `fmt`, and a wasm32 build check of `busfactor-rs-core` so it stays free of native dependencies.
-2. **M1 Metric core**: data model, the four strategies, thresholds, aggregation levels, Python 2.7 rounding, Gitana JSON reader, old JSON writer. Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
-3. **M2 Git extraction from a local repo**: gix walk for one ref, renames, deletions, all branches and tags in the clone with per-reference duplication, Gitana's alias matching. Done when validation step 2 passes for busfactor and pytest.
+2. **M1 Metric core**: History model, the four strategies, thresholds, aggregation levels, Python 2.7 rounding, compat flags with the legacy expansion of duplicates, Gitana repo\_data.json to History adapter, old JSON writer. Done when `compute --legacy-json` reproduces all seven baseline runs (validation step 1).
+3. **M2 Git extraction from a local repo**: gix walk for one ref, renames, deletions, all branches and tags in the clone with the refs of each change, raw identities and .mailmap text (D19); confirm that Gitana's alias matching needs only names and emails. Done when validation step 2 passes for busfactor and pytest.
 4. **M3 End-to-end CLI**: clone with `--depth`, `.env` configuration, progress output. Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.
 5. **M4 HTML report**: one self-contained file with plain SVG; its views are plain JS modules that take result data, so v2 reuses them. Done when every number in the report matches the JSON output. Release v1.0.
 
 ### v1.1: fixed mode
 
-6. **M5 Fixed mode**: `--mode fixed` with the corrections listed under findings and one ref per run (HEAD by default, or a named ref); old-versus-new evaluation and speed numbers (validation steps 3 and 4).
+6. **M5 Fixed mode**: `--mode fixed` with the corrections listed under findings and one ref per run (HEAD by default, or a named ref); old-versus-new evaluation and speed numbers (validation steps 3 and 4). Open question: keep Python 2.7 rounding in fixed mode, or switch to plain decimal rounding.
 
 ### v2: local web server
 
-7. **M6 WebAssembly and history file**: `busfactor-rs-wasm` bindings and a versioned history file export. Done when the core in a browser gives the same numbers as natively.
+7. **M6 WebAssembly and history file**: `busfactor-rs-wasm` bindings and a versioned history file export. Done when the core in a browser gives the same numbers as natively. Open question: the history file format (JSON, compressed JSON or a binary format).
 8. **M7 serve**: localhost only with a token in the URL, opens the default browser, loads a history file, recomputes live when X, Y or the metric change.
 9. **M8 Analyze from the page**: enter a path or URL; the server clones and extracts with progress shown and caches histories.
 10. **M9 Container image** (optional).
