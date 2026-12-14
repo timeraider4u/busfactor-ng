@@ -62,8 +62,9 @@ Findings that affect the rewrite:
 - **Only file-level works.** Gitana's exporter never writes the `lines` field and the GUI offers only "file" as detail level. The line-level code paths are dead, and one of them references an attribute that does not exist (`Metrics.OWNERSHIP_CALCULATION`).
 - **Changes are duplicated once per reference.** The export joins each change with every branch and tag that contains its commit. In `output/pytest`, 54,199 of 56,705 file changes are duplicates (about 22×). "Multiple changes" is inflated by this; "last change" is not; the two distinct metrics are mostly unaffected because duplicates sit next to each other.
 - **Shallow clones shrink the file set.** At depth 500, django exports 135 files, all touched within those 500 commits. Files untouched since the shallow boundary are missing.
+- **Gitana's import skips or reclassifies changes.** Merges record none. A rename records only the rename, not edits made with it. A change that only removes lines counts as a deletion, and a file whose latest such deletion is newer than its other changes is left out; so is every file ever renamed away. Paths git quotes (non-ASCII) get no changes. A commit at a shallow boundary is diffed against its parent when another ref brought that in.
 - **The branch panel never loads.** The viewer requests `data/references.json`; the metric writes `.references.json`.
-- **Identity is the author name** after Gitana's alias matching. Committers are added to the user list too, which is why "GitHub" shows up with 0% knowledge.
+- **Identity is one person per email.** Gitana stores users by email (by name when the email is empty), compared case-insensitively by MySQL, and keeps the name it saw first; a git-only import does no other alias matching. Committers are added to the user list too, which is why "GitHub" shows up with 0% knowledge.
 - **The project name is always `target_repo`**, the alias passed to Gitana.
 - **Extensions are treated two ways:** `exts.json` lowercases and takes the last dot segment; `extension_relevance.json` uses the raw extension.
 - **Edge cases crash:** a fixed X that no author reaches leaves the primary list empty and divides by zero. The GUI rejects Y = 1 although the README allows it.
@@ -120,12 +121,14 @@ Inside the core (D17–D19), the metric computes from a neutral `History`, never
 ```text
 busfactor-rs-core     (no I/O, wasm-safe)
 ├── history           neutral model: files → changes (+ refs per change),
-│                     raw author/committer identities, .mailmap text
+│                     raw author/committer identities, .mailmap text;
+│                     RawHistory: what git reports per commit
 ├── metric            4 strategies, X/Y, aggregation, Py2.7 rounding
 ├── compat            Compat flags; legacy expansion of duplicates,
-│                     Gitana alias matching or .mailmap
-└── legacy            Gitana repo_data.json ⇄ History; old output JSON
-busfactor-rs-git      repo → History (gix)
+│                     Gitana identity matching or .mailmap
+└── legacy            Gitana repo_data.json ⇄ History; old output JSON;
+                      resolve: RawHistory → History by Gitana's rules
+busfactor-rs-git      repo → RawHistory (gix)
 busfactor-rs-cli      --mode legacy|fixed → Compat
 ```
 
@@ -200,14 +203,14 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Compat flags with the legacy expansion of duplicates
     - [x] Gitana repo\_data.json to History adapter
     - [x] Old JSON writer
-- [ ] **M2 Git extraction from a local repo**
+- [x] **M2 Git extraction from a local repo**
 
     Done when validation step 2 passes for busfactor and pytest.
 
-    - [ ] gix walk for one ref, renames, deletions
-    - [ ] All branches and tags in the clone, with the refs of each change
-    - [ ] Raw identities and .mailmap text (D19)
-    - [ ] Confirm that Gitana's alias matching needs only names and emails
+    - [x] gix walk for one ref, renames, deletions
+    - [x] All branches and tags in the clone, with the refs of each change
+    - [x] Raw identities and .mailmap text (D19)
+    - [x] Confirm that Gitana's alias matching needs only names and emails
 - [ ] **M3 End-to-end CLI**
 
     Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.

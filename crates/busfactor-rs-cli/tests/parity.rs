@@ -1,13 +1,17 @@
-//! Validation step 1 of the migration plan: `compute --legacy-json` must
-//! reproduce the old tool's JSON files from Gitana's `repo_data.json`.
+//! Validation steps 1 and 2 of the migration plan.
 //!
-//! Python 2 dict order made the order of ties arbitrary, so lists are
-//! compared as sets where the old order carried no meaning. Numbers must be
-//! equal exactly.
+//! Step 1: `compute --legacy-json` must reproduce the old tool's JSON files
+//! from Gitana's `repo_data.json`. Step 2: `export` must produce, from the
+//! same repository, the same files with the same change lists as Gitana's
+//! `repo_data.json`, and computing from it must again give the old files.
 //!
-//! `fixtures/busfactor` is committed and always checked. The other baseline
-//! runs live in the git-ignored `old-busfactor-podman/output/` and are
-//! checked when present.
+//! Python 2 dict order and MySQL made the order of ties and of files
+//! arbitrary, so those are compared as sets. Numbers must be equal exactly.
+//!
+//! `fixtures/busfactor` is committed and always checked. The baseline runs
+//! live in the git-ignored `old-busfactor-podman/output/`, their
+//! repositories in `old-busfactor-podman/repos/` (made by
+//! `scripts/baseline-repos.sh`); each is checked when present.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,17 +29,61 @@ const OUTPUTS: [&str; 6] = [
     "project_info.json",
 ];
 
-/// Baseline runs and the metric each was made with (all X = 1/D, Y = 0.5).
-const BASELINES: [(&str, &str); 7] = [
-    ("busfactor", "last-change"),
-    ("busfactor-backup", "last-change"),
-    ("django", "last-change"),
-    ("pytest", "weighted-distinct-changes"),
-    ("pytest-distinct-change", "distinct-changes"),
-    ("pytest-last-change", "last-change"),
-    (
+struct Baseline {
+    run: &'static str,
+    /// The metric of the run; all used X = 1/D and Y = 0.5.
+    metric: &'static str,
+    /// Directory under `old-busfactor-podman/repos/`.
+    repo: &'static str,
+    reference: &'static str,
+}
+
+const fn baseline(
+    run: &'static str,
+    metric: &'static str,
+    repo: &'static str,
+    reference: &'static str,
+) -> Baseline {
+    Baseline {
+        run,
+        metric,
+        repo,
+        reference,
+    }
+}
+
+const BASELINES: [Baseline; 7] = [
+    baseline("busfactor", "last-change", "busfactor", "origin/master"),
+    baseline(
+        "busfactor-backup",
+        "last-change",
+        "busfactor",
+        "origin/master",
+    ),
+    baseline("django", "last-change", "django", "origin/stable/5.2.x"),
+    baseline(
+        "pytest",
+        "weighted-distinct-changes",
+        "pytest",
+        "origin/9.2.x",
+    ),
+    baseline(
+        "pytest-distinct-change",
+        "distinct-changes",
+        "pytest",
+        "origin/9.2.x",
+    ),
+    baseline(
+        "pytest-last-change",
+        "last-change",
+        "pytest",
+        "origin/9.2.x",
+    ),
+    baseline(
         "pytest-weighted-distinct-change",
         "weighted-distinct-changes",
+        "pytest",
+        "origin/9.2.x",
     ),
 ];
 
@@ -89,18 +137,28 @@ fn assert_same(run: &str, expected_dir: &Path, actual_dir: &Path) {
         match file {
             // File order is the input order and therefore stable.
             "files.json" => {
-                let (old, new) = (old.as_array().unwrap(), new.as_array().unwrap());
-                assert_eq!(old.len(), new.len(), "{what}: file count");
-                for (o, n) in old.iter().zip(new) {
+                let by_path = |v: &Value| -> BTreeMap<String, Value> {
+                    v.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|f| (format!("{}{}", f["dirs"][0], f["name"]), f.clone()))
+                        .collect()
+                };
+                let (old, new) = (by_path(&old), by_path(&new));
+                assert_eq!(
+                    old.keys().collect::<Vec<_>>(),
+                    new.keys().collect::<Vec<_>>(),
+                    "{what}: files"
+                );
+                for (path, o) in &old {
+                    let n = &new[path];
                     for key in ["name", "dirs", "ext", "ref", "type"] {
-                        assert_eq!(o[key], n[key], "{what}: {key} of {}", o["name"]);
+                        assert_eq!(o[key], n[key], "{what}: {key} of {path}");
                     }
                     assert_eq!(
                         bus_factor(&o["bus_factor"]),
                         bus_factor(&n["bus_factor"]),
-                        "{what}: bus factor of {:?}{}",
-                        o["dirs"][0],
-                        o["name"]
+                        "{what}: bus factor of {path}"
                     );
                 }
             }
@@ -142,17 +200,18 @@ fn assert_same(run: &str, expected_dir: &Path, actual_dir: &Path) {
     }
 }
 
-fn check(run: &str, metric: &str, dir: &Path) {
+/// Computes from `input` and compares with the run's files in `expected`.
+fn check(run: &str, metric: &str, input: &Path, expected: &Path) {
     let out = tempdir(run);
     Command::cargo_bin("busfactor-rs")
         .unwrap()
         .args(["compute", "--metric", metric, "--legacy-json"])
-        .arg(dir.join("repo_data.json"))
+        .arg(input)
         .arg("--output")
         .arg(&out)
         .assert()
         .success();
-    assert_same(run, dir, &out);
+    assert_same(run, expected, &out);
     assert!(out.join(".references.json").is_file());
     std::fs::remove_dir_all(&out).unwrap();
 }
@@ -163,21 +222,102 @@ fn tempdir(run: &str) -> PathBuf {
     dir
 }
 
-#[test]
-fn committed_busfactor_fixture() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/busfactor");
-    check("fixture-busfactor", "last-change", &dir);
+/// Per file path: changes grouped by authored date (newest first), each
+/// group sorted, as (sha, author, committer, copies).
+type ChangeLists = BTreeMap<String, Vec<(String, Vec<(String, String, String, usize)>)>>;
+
+fn change_lists(repo_data: &Path) -> ChangeLists {
+    let text = std::fs::read_to_string(repo_data).unwrap();
+    let h = busfactor_rs_core::legacy::read_repo_data(&text).unwrap();
+    let mut out = ChangeLists::new();
+    for file in &h.files {
+        let mut groups: Vec<(String, Vec<_>)> = Vec::new();
+        for change in &file.changes {
+            let c = h.commit(change.commit);
+            let entry = (
+                c.sha.clone(),
+                c.author.name.clone(),
+                c.committer.name.clone(),
+                change.refs.len(),
+            );
+            match groups.last_mut() {
+                Some((date, group)) if *date == c.authored_date => group.push(entry),
+                _ => groups.push((c.authored_date.clone(), vec![entry])),
+            }
+        }
+        for (_, group) in &mut groups {
+            group.sort();
+        }
+        out.insert(file.path.clone(), groups);
+    }
+    out
 }
 
 #[test]
+fn committed_busfactor_fixture() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/busfactor");
+    check(
+        "fixture-busfactor",
+        "last-change",
+        &dir.join("repo_data.json"),
+        &dir,
+    );
+}
+
+/// Step 1.
+#[test]
 fn local_baseline_runs() {
     let root = workspace().join("old-busfactor-podman/output");
-    for (run, metric) in BASELINES {
-        let dir = root.join(run);
-        if dir.join("repo_data.json").is_file() {
-            check(run, metric, &dir);
+    for b in BASELINES {
+        let dir = root.join(b.run);
+        let input = dir.join("repo_data.json");
+        if input.is_file() {
+            check(b.run, b.metric, &input, &dir);
         } else {
-            eprintln!("skipped {run}: no baseline at {}", dir.display());
+            eprintln!("skipped {}: no baseline at {}", b.run, dir.display());
         }
+    }
+}
+
+/// Step 2, and step 1 again on the extracted history.
+#[test]
+fn local_baseline_runs_from_git() {
+    let root = workspace().join("old-busfactor-podman");
+    // One export per repository and ref, shared by its runs.
+    let mut exported: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    for b in BASELINES {
+        let expected = root.join("output").join(b.run);
+        let repo = root.join("repos").join(b.repo);
+        if !expected.join("repo_data.json").is_file() || !repo.is_dir() {
+            eprintln!("skipped {} from git: baseline or repository missing", b.run);
+            continue;
+        }
+        let json = exported.entry(b.repo).or_insert_with(|| {
+            let out = tempdir(&format!("{}-git", b.repo));
+            std::fs::create_dir_all(&out).unwrap();
+            let json = out.join("repo_data.json");
+            Command::cargo_bin("busfactor-rs")
+                .unwrap()
+                .args(["export", "--ref", b.reference, "--legacy-json"])
+                .arg(&json)
+                .arg(&repo)
+                .assert()
+                .success();
+            json
+        });
+        let (old, new) = (
+            change_lists(&expected.join("repo_data.json")),
+            change_lists(json),
+        );
+        assert_eq!(
+            old.keys().collect::<Vec<_>>(),
+            new.keys().collect::<Vec<_>>(),
+            "{}: file set",
+            b.run
+        );
+        for (path, changes) in &old {
+            assert_eq!(changes, &new[path], "{}: changes of {path}", b.run);
+        }
+        check(&format!("{}-from-git", b.run), b.metric, json, &expected);
     }
 }

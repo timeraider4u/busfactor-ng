@@ -1,0 +1,165 @@
+//! Extraction from a small repository built with the git command line.
+
+use std::path::Path;
+use std::process::Command;
+
+use busfactor_rs_core::history::{ChangeKind, RawHistory};
+use busfactor_rs_core::legacy;
+
+fn git(dir: &Path, args: &[&str], who: (&str, &str), day: u32) {
+    let date = format!("2020-01-{day:02}T12:00:00Z");
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", who.0)
+        .env("GIT_AUTHOR_EMAIL", who.1)
+        .env("GIT_COMMITTER_NAME", who.0)
+        .env("GIT_COMMITTER_EMAIL", who.1)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+const ANN: (&str, &str) = ("Ann", "ann@example.org");
+const ANN_LOWER: (&str, &str) = ("ann", "ANN@example.org");
+const BOB: (&str, &str) = ("Bob", "bob@example.org");
+const CY: (&str, &str) = ("Cy", "cy@example.org");
+
+/// main: c1 (root, Ann) → c2 (Bob) → c3 rename (ann) → merge of side (c4, Cy).
+/// Tag v1 at c3; `origin/main` and `origin/HEAD` as after a clone.
+fn sample_repo(dir: &Path) {
+    let write = |name: &str, data: &[u8]| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    };
+    git(dir, &["init", "-q", "-b", "main"], ANN, 1);
+    write("a.txt", b"one\ntwo\nthree\nfour\n");
+    write("b.bin", b"\0\x01\x02");
+    write("keep.txt", b"x\ny\n");
+    git(dir, &["add", "."], ANN, 1);
+    git(dir, &["commit", "-q", "-m", "c1"], ANN, 1);
+
+    write("a.txt", b"one\n2\nthree\nfour\n");
+    write("keep.txt", b"x\n");
+    git(dir, &["commit", "-q", "-am", "c2"], BOB, 2);
+
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    git(dir, &["mv", "a.txt", "src/c.txt"], ANN_LOWER, 3);
+    git(dir, &["commit", "-q", "-m", "c3"], ANN_LOWER, 3);
+    git(dir, &["tag", "v1"], ANN_LOWER, 3);
+
+    git(dir, &["checkout", "-q", "-b", "side"], CY, 4);
+    write("d.txt", b"d\n");
+    git(dir, &["add", "d.txt"], CY, 4);
+    git(dir, &["commit", "-q", "-m", "c4"], CY, 4);
+    git(dir, &["checkout", "-q", "main"], CY, 5);
+    git(
+        dir,
+        &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+        CY,
+        5,
+    );
+
+    git(
+        dir,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+        CY,
+        5,
+    );
+    git(
+        dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        CY,
+        5,
+    );
+}
+
+/// Builds the sample in a directory of its own per test.
+fn extract_sample(test: &str) -> RawHistory {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("extract-{test}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    sample_repo(&dir);
+    busfactor_rs_git::extract(&dir, None).unwrap()
+}
+
+#[test]
+fn reports_refs_commits_and_changes() {
+    let raw = extract_sample("refs");
+    assert_eq!(raw.refs, ["origin/main", "v1"]);
+    assert_eq!(raw.ref_name(raw.reference), "origin/main");
+
+    let summary: Vec<(String, Vec<u32>, usize)> = raw
+        .commits
+        .iter()
+        .map(|c| {
+            (
+                c.commit.authored_date.clone(),
+                c.refs.clone(),
+                c.changes.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("2020-01-01 12:00:00".into(), vec![0, 1], 3),
+            ("2020-01-02 12:00:00".into(), vec![0, 1], 2),
+            ("2020-01-03 12:00:00".into(), vec![0, 1], 1),
+            ("2020-01-04 12:00:00".into(), vec![0], 1),
+            // The merge reports no changes.
+            ("2020-01-05 12:00:00".into(), vec![0], 0),
+        ]
+    );
+    assert!(raw.commits[0].root);
+
+    let c1 = &raw.commits[0].changes;
+    let bin = c1.iter().find(|c| c.path == "b.bin").unwrap();
+    assert_eq!(
+        (bin.kind.clone(), bin.added, bin.removed),
+        (ChangeKind::Added, 0, 0)
+    );
+
+    let c2 = &raw.commits[1].changes;
+    let counts: Vec<_> = c2
+        .iter()
+        .map(|c| (c.path.as_str(), c.added, c.removed))
+        .collect();
+    assert_eq!(counts, [("a.txt", 1, 1), ("keep.txt", 0, 1)]);
+
+    let rename = &raw.commits[2].changes[0];
+    assert_eq!(rename.path, "src/c.txt");
+    assert_eq!(
+        rename.kind,
+        ChangeKind::Renamed {
+            from: "a.txt".into()
+        }
+    );
+}
+
+#[test]
+fn resolves_like_gitana() {
+    let h = legacy::resolve(&extract_sample("resolve"));
+    let files: Vec<(&str, usize)> = h
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.changes.len()))
+        .collect();
+    // a.txt was renamed away; keep.txt's last change only removed a line.
+    assert_eq!(files, [("b.bin", 1), ("src/c.txt", 3), ("d.txt", 1)]);
+
+    // Identities by email: "ann" <ANN@…> is Ann.
+    let compat = busfactor_rs_core::compat::Compat::LEGACY;
+    let ids = compat.identities(&h.commits);
+    let renamer = h.files[1].changes[0].commit as usize;
+    assert_eq!(ids[renamer][0].name, "Ann");
+}

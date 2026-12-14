@@ -14,3 +14,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# gix's diffs are slow unoptimized; the parity tests extract real repositories.
+[profile.dev.package."*"]
+opt-level = 2

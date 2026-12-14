@@ -5,11 +5,16 @@
 //! the reader stores each change once with those refs, and
 //! `Compat::duplicate_changes_per_ref` expands them again.
 
+mod resolve;
+
 use std::io::Write;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 
+pub use resolve::{PROJECT, resolve};
+
+use crate::compat::Compat;
 use crate::history::{Change, Commit, File, History, HistoryBuilder, Identity, RefId};
 use crate::metric::{Expert, Group, Results};
 
@@ -315,14 +320,109 @@ struct ProjectOut<'a> {
 
 /// `json.dumps({key: value}) + "\n"` in Python 2.7 `simplejson`.
 fn dump<T: Serialize + ?Sized>(key: &str, value: &T) -> String {
+    let wrapped: IndexMap<&str, &T> = IndexMap::from([(key, value)]);
+    let mut out = simplejson(&wrapped);
+    out.push('\n');
+    out
+}
+
+/// `json.dumps(value)` in Python 2.7 `simplejson`.
+fn simplejson<T: Serialize + ?Sized>(value: &T) -> String {
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut out, SimpleJson);
-    let wrapped: IndexMap<&str, &T> = IndexMap::from([(key, value)]);
-    wrapped
+    value
         .serialize(&mut ser)
         .expect("serializing to memory cannot fail");
-    out.push(b'\n');
     String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+/// Gitana's `repo_data.json` for a history: one line per file with the
+/// fields [`read_repo_data`] reads, in Gitana's layout (each change once per
+/// ref, the sha in `additions`). Identities are resolved as `compat` says,
+/// as Gitana exported them.
+pub fn write_repo_data(history: &History, compat: &Compat) -> String {
+    let identities = compat.identities(&history.commits);
+    let reference = history.ref_name(history.reference);
+    let mut out = String::new();
+    for (index, file) in history.files.iter().enumerate() {
+        let mut commits = Vec::new();
+        let mut file_changes = Vec::new();
+        for change in &file.changes {
+            let commit = history.commit(change.commit);
+            let [author, committer] = identities[change.commit as usize];
+            for &r in &change.refs {
+                commits.push(CommitRefOut {
+                    sha: &commit.sha,
+                    reference: history.ref_name(r),
+                });
+                file_changes.push(FileChangeOut {
+                    author: PersonOut::from(author),
+                    committer: PersonOut::from(committer),
+                    authored_date: &commit.authored_date,
+                    committed_date: &commit.committed_date,
+                    additions: &commit.sha,
+                });
+            }
+        }
+        let entry = EntryOut {
+            repo: &history.project,
+            reference,
+            id: (index + 1).to_string(),
+            name: file.name(),
+            ext: file.extension(),
+            dirs: file.dirs(),
+            commits,
+            file_changes,
+        };
+        out.push_str(&simplejson(&entry));
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct EntryOut<'a> {
+    repo: &'a str,
+    #[serde(rename = "ref")]
+    reference: &'a str,
+    id: String,
+    name: &'a str,
+    ext: &'a str,
+    dirs: Vec<String>,
+    commits: Vec<CommitRefOut<'a>>,
+    file_changes: Vec<FileChangeOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct CommitRefOut<'a> {
+    sha: &'a str,
+    #[serde(rename = "ref")]
+    reference: &'a str,
+}
+
+#[derive(Serialize)]
+struct FileChangeOut<'a> {
+    author: PersonOut<'a>,
+    committer: PersonOut<'a>,
+    authored_date: &'a str,
+    committed_date: &'a str,
+    /// Gitana's shifted column: the sha.
+    additions: &'a str,
+}
+
+#[derive(Serialize)]
+struct PersonOut<'a> {
+    name: &'a str,
+    email: &'a str,
+}
+
+impl<'a> From<&'a Identity> for PersonOut<'a> {
+    fn from(who: &'a Identity) -> Self {
+        PersonOut {
+            name: &who.name,
+            email: &who.email,
+        }
+    }
 }
 
 struct SimpleJson;
@@ -466,6 +566,16 @@ mod tests {
         assert!(get("user_relevance.json").contains("{\"name\": \"GitHub\", \"knowledge\": 0, "));
         assert!(get("dirs.json").contains("\"ref\": \"origin/main\""));
         assert!(!get("exts.json").contains("\"ref\""));
+    }
+
+    #[test]
+    fn written_repo_data_reads_back_to_the_same_results() {
+        let text = LINE.replace('\n', " ");
+        let h = read_repo_data(&text).unwrap();
+        let again = read_repo_data(&write_repo_data(&h, &Compat::LEGACY)).unwrap();
+        assert_eq!(again.files, h.files);
+        let params = Params::default();
+        assert_eq!(compute(&again, &params), compute(&h, &params));
     }
 
     #[test]

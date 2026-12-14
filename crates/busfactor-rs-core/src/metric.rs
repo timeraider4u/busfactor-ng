@@ -255,16 +255,17 @@ pub fn compute(history: &History, params: &Params) -> Results {
     let mut users: IndexSet<&str> = IndexSet::new();
     let mut ext_counts: IndexMap<&str, usize> = IndexMap::new();
 
+    let identities = compat.identities(&history.commits);
     for file in &history.files {
         let mut authors = Vec::new();
         for change in &file.changes {
-            let commit = history.commit(change.commit);
-            users.insert(&commit.author.name);
+            let [author, committer] = identities[change.commit as usize];
+            users.insert(&author.name);
             if compat.committers_are_users {
-                users.insert(&commit.committer.name);
+                users.insert(&committer.name);
             }
             let n = compat.multiplicity(change);
-            authors.extend(std::iter::repeat_n(commit.author.name.as_str(), n));
+            authors.extend(std::iter::repeat_n(author.name.as_str(), n));
         }
         let ext = file.extension();
         *ext_counts.entry(ext).or_default() += 1;

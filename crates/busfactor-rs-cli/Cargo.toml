@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 busfactor-rs-core = { version = "0.1.0", path = "../busfactor-rs-core" }
+busfactor-rs-git = { version = "0.1.0", path = "../busfactor-rs-git" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

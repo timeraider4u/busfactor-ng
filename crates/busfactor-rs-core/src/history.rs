@@ -3,7 +3,8 @@
 //! repository's `.mailmap` text (D17, D19).
 //!
 //! The metric never reads Gitana's format; `legacy` converts it into this
-//! model, and `busfactor-rs-git` (M2) will fill it from a repository.
+//! model. `busfactor-rs-git` reports what git says as a [`RawHistory`], and
+//! `legacy::resolve` turns that into a `History` by Gitana's rules.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,8 @@ pub struct History {
     /// The ref this history was taken for.
     pub reference: RefId,
     pub refs: Vec<String>,
+    /// In the order the source met them; for git, oldest first. Identity
+    /// rules that keep the first name seen depend on this order.
     pub commits: Vec<Commit>,
     pub files: Vec<File>,
     /// The repository's `.mailmap` text, if it has one (D19).
@@ -67,6 +70,63 @@ impl History {
         &self.commits[id as usize]
     }
 
+    pub fn ref_name(&self, id: RefId) -> &str {
+        &self.refs[id as usize]
+    }
+}
+
+/// What git reports, before any mode's rules: per commit its refs and the
+/// paths it changed. `legacy::resolve` turns it into a [`History`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawHistory {
+    /// The repository's own name, e.g. its directory.
+    pub project: String,
+    /// The ref to analyze.
+    pub reference: RefId,
+    pub refs: Vec<String>,
+    /// Oldest first.
+    pub commits: Vec<RawCommit>,
+    pub mailmap: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawCommit {
+    pub commit: Commit,
+    /// Every ref whose history contains the commit.
+    pub refs: Vec<RefId>,
+    /// A commit without parents, whose changes add its whole tree.
+    pub root: bool,
+    /// At the boundary of a shallow clone: git shows it as adding its whole
+    /// tree, although its parent may be in the repository.
+    pub shallow: bool,
+    /// Against the only parent, if that is in the repository. Empty for
+    /// merges.
+    pub changes: Vec<PathChange>,
+}
+
+/// One path changed by a commit, with `git diff --numstat` line counts
+/// (0 and 0 for binary content).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathChange {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    /// Moved from another path, possibly with edits; line counts are those
+    /// edits.
+    Renamed {
+        from: String,
+    },
+}
+
+impl RawHistory {
     pub fn ref_name(&self, id: RefId) -> &str {
         &self.refs[id as usize]
     }

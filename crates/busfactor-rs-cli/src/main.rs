@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use busfactor_rs_core::compat::Compat;
 use busfactor_rs_core::legacy;
 use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -21,6 +22,22 @@ enum Command {
     /// Compute the bus factor from an existing history and write the old
     /// tool's JSON files.
     Compute(ComputeArgs),
+    /// Read a local git repository and write its history as Gitana's
+    /// repo_data.json, for checking against the old tool.
+    Export(ExportArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ExportArgs {
+    /// Path of the git repository.
+    repo: PathBuf,
+    /// Ref to analyze, e.g. origin/main or a tag [default: origin/HEAD's
+    /// target].
+    #[arg(long = "ref", value_name = "REF")]
+    reference: Option<String>,
+    /// Where to write repo_data.json.
+    #[arg(long, value_name = "FILE")]
+    legacy_json: PathBuf,
 }
 
 #[derive(Debug, clap::Args)]
@@ -74,6 +91,7 @@ fn share(s: &str) -> Result<f64> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Compute(args) => compute(args),
+        Command::Export(args) => export(args),
     }
 }
 
@@ -98,5 +116,14 @@ fn compute(args: ComputeArgs) -> Result<()> {
         let path = args.output.join(name);
         fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     }
+    Ok(())
+}
+
+fn export(args: ExportArgs) -> Result<()> {
+    let raw = busfactor_rs_git::extract(&args.repo, args.reference.as_deref())?;
+    let history = legacy::resolve(&raw);
+    let text = legacy::write_repo_data(&history, &Compat::LEGACY);
+    fs::write(&args.legacy_json, text)
+        .with_context(|| format!("writing {}", args.legacy_json.display()))?;
     Ok(())
 }

@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+busfactor-rs-core = { version = "0.1.0", path = "../busfactor-rs-core" }
+gix = { version = "0.87.1", default-features = false, features = ["sha1", "blob-diff", "revision", "max-performance-safe"] }
+thiserror = "2.0.21"
 
 [lints]
 workspace = true
