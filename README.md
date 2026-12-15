@@ -136,7 +136,7 @@ podman-compose up --build   # add -d to run it in the background
 podman-compose down         # stop and remove the container
 ```
 Each URL entered in the page is cloned into a sub-folder of `./clones`
-(git-ignored), which compose mounts as the server's `--clones` folder: after a
+(its contents are git-ignored), which compose mounts as the server's `--clones` folder: after a
 restart the server reads the clone kept there instead of cloning again, until
 "Read again" in the page. The container runs as you (`keep-id` maps your user
 to the image's user), so the clones are yours; delete a sub-folder to forget
