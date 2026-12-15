@@ -12,7 +12,7 @@
 //! send any Origin. They can therefore make the server clone a URL, with this
 //! user's git credentials and SSH keys, or read any repository this user can
 //! read, and fetch its history. This risk is accepted: the container image
-//! (M9) is the place to isolate it.
+//! (M10) is the place to isolate it.
 //!
 //! Histories are kept in memory while the server runs. A URL is cloned again
 //! only when the page asks to; a local repository is read again when its

@@ -12,7 +12,7 @@ All decisions are settled. Comment on a row to reopen one.
 
 | # | Decision | Options | Choice | Status |
 | --- | --- | --- | --- | --- |
-| D1 | What runs where | static HTML report from the CLI · local web server with a browser UI · GitHub Pages, fully in the browser | v1: the CLI writes HTML reports. v2: a `serve` command on localhost whose browser UI recomputes metrics in WebAssembly. GitHub Pages is out of scope: browsers cannot clone from github.com without a CORS proxy. | Settled |
+| D1 | What runs where | static HTML report from the CLI · local web server with a browser UI · GitHub Pages, fully in the browser | v1: the CLI writes static HTML reports. v2: a `serve` command on localhost whose browser UI asks the server to recompute, with the native core and the history in the server's memory. Sharing goes through the container image. No GitHub Pages (browsers cannot clone from github.com without a CORS proxy) and no report that recomputes without the server. | Settled |
 | D2 | UI technology | eframe/egui · Leptos · vanilla JS | Vanilla JS in the browser, no native window. A browser UI also runs from a container without X11. | Settled |
 | D3 | Git backend | gix (gitoxide) · git2 · parse `git log` output | gix. git2 only as fallback if gix rename tracking cannot match Gitana's. | Settled |
 | D4 | Old quirks | always legacy · always fixed · both | v1.0 reproduces the old tool's numbers exactly, as its only mode. It fixes only what never changes a produced number: the divide-by-zero crash, the Y = 1 rejection, arbitrary tie order. v1.1 adds fixed mode. | Settled |
@@ -22,7 +22,7 @@ All decisions are settled. Comment on a row to reopen one.
 | D8 | Output format | old JSON files · new schema · both | The old JSON files and names, by default. A new versioned format is optional for v3. | Settled |
 | D9 | Filters | none · excluded extensions and path globs · bot filter | Not in v1 or v2; optional for v3. | Settled |
 | D10 | References per run | one ref · several refs compared | v1.0 (legacy) reads all branches and tags as Gitana did; parity of the duplicates and `.references.json` needs it. Fixed mode (v1.1) analyzes one ref per run: `HEAD` by default, `--ref <name>` for another. Comparing several refs is optional for v3. | Settled |
-| D11 | Names | busfactor-ng · busfactor-rs | Repo stays busfactor-ng. All crates use the `busfactor-rs-` prefix: `busfactor-rs-core`, `busfactor-rs-git`, `busfactor-rs-cli`, later `busfactor-rs-wasm`. Binary and container image: `busfactor-rs`. Environment variables keep the `BUSFACTOR_*` prefix. | Settled |
+| D11 | Names | busfactor-ng · busfactor-rs | Repo stays busfactor-ng. All crates use the `busfactor-rs-` prefix: `busfactor-rs-core`, `busfactor-rs-git`, `busfactor-rs-cli`. Binary and container image: `busfactor-rs`. Environment variables keep the `BUSFACTOR_*` prefix. | Settled |
 | D12 | Packaging | plain binary · .deb · container · GitHub Pages | Plain binary for v1. A container image is optional, as the last v2 step. No GitHub Pages. | Settled |
 | D13 | Configuration | `.env` · TOML · command line | A `.env` file (read with dotenvy), `BUSFACTOR_*` environment variables, command-line overrides. Precedence: command line, environment, `.env`, defaults. `--env-file <path>` picks another file. The old `.env.*` files are not supported. | Settled |
 | D14 | Report form | one self-contained file · folder with assets | One self-contained `.html` with data, JS and SVG embedded. It opens from disk; a page opened via `file://` cannot load separate data files. | Settled |
@@ -261,9 +261,24 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     Done when a repository entered on the page shows the same numbers as `compute`, and entering it again takes it from the cache.
 
     - [x] Enter a path or URL, with an optional ref and depth; serve without a repository starts with this form
-    - [x] The server clones and extracts with progress shown: gix's current clone step (such as "decompressing 92.2MB"), then the commits read. Accepted risk: any user of the machine can make the server clone or read repositories as the user running it, until the container image (M9) isolates it
+    - [x] The server clones and extracts with progress shown: gix's current clone step (such as "decompressing 92.2MB"), then the commits read. Accepted risk: any user of the machine can make the server clone or read repositories as the user running it, until the container image (M10) isolates it
     - [x] Caches histories in memory while the server runs: a URL until "Read again", a local repository until its branches, tags or HEAD move. In scripts/check.sh the page enters pytest at depth 500 twice, and the second time must come from the cache
-- [ ] **M9 Container image** (optional)
+- [ ] **M9 Drop WebAssembly**
+
+    Done when the page of `serve` shows the same numbers as `compute`, computed by the server, and the build needs neither the wasm32 target for the UI nor wasm-bindgen-cli.
+
+    - [ ] `Analysis` (a history file, each mode's history resolved once) moves from `busfactor-rs-wasm` into `busfactor-rs-core` as a plain type, shared by `compute --history` and `serve`
+    - [ ] `serve` recomputes on the server: a compute request with history, mode, metric, X and Y returns the old tool's output files, computed off the async thread. The page still recomputes once per frame and ignores answers older than its latest request
+    - [ ] Opening a history file from disk uploads it to the server, which keeps it in the in-memory history cache
+    - [ ] Removed: `busfactor-rs-wasm` and its browser check, the CLI's `build.rs`, `scripts/build-wasm.sh`, the wasm package steps of `scripts/check.sh` and `'wasm-unsafe-eval'` in the CSP. The wasm32 build check of `busfactor-rs-core` stays, so the core stays free of native dependencies
+    - [ ] `scripts/serve-check.sh` (every mode and metric on the page against `compute`) is the browser check; D1, D11, the crate table, the architecture diagram and the README describe the server-side recompute
+- [ ] **M10 Container image** (optional)
+
+    Done when the image, built locally from the repository, writes the same output as the native binary, and its serve page shows the native numbers in headless Firefox. Nothing is pushed to a registry.
+
+    - [ ] Containerfile: build stage with the pinned toolchain; runtime stage distroless cc, non-root, no shell, git or credentials. Repositories and output come in only as mounted folders
+    - [ ] serve --listen (default 127.0.0.1, warns when not loopback); the image listens on 0.0.0.0 inside its own network and is published as -p 127.0.0.1:8730:8730. Host and Origin checks unchanged, so host and container port must match. serve also stops on SIGTERM
+    - [ ] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container; README shows how to run it with podman and docker
 
 ### v3 (optional)
 
