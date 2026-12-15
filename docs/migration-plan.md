@@ -277,8 +277,10 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     Done when the image, built locally from the repository, writes the same output as the native binary, and its serve page shows the native numbers in headless Firefox. Nothing is pushed to a registry.
 
     - [ ] Containerfile: build stage with the pinned toolchain; runtime stage distroless cc, non-root, no shell, git or credentials. Repositories and output come in only as mounted folders
-    - [ ] serve --listen (default 127.0.0.1, warns when not loopback); the image listens on 0.0.0.0 inside its own network and is published as -p 127.0.0.1:8730:8730. Host and Origin checks unchanged, so host and container port must match. serve also stops on SIGTERM
-    - [ ] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container; README shows how to run it with podman and docker
+    - [ ] serve --listen (default 127.0.0.1, warns when not loopback); serve also stops on SIGTERM. The image sets BUSFACTOR_PORT=8080 and listens on 0.0.0.0:8080 inside its own network; the README publishes it as -p 127.0.0.1:8080:8080 and says any host port works. The native default stays 8730
+    - [ ] Host and Origin checks no longer depend on the port: Host must name 127.0.0.1 or localhost, and a request that changes anything must have an Origin equal to http:// plus its own Host. Tests: a mapped host port is accepted, a page on another localhost port is refused
+    - [ ] The image prints http://127.0.0.1:8080/ and says to use the published host port instead when it is another one; the container cannot see its host port
+    - [ ] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container, published on a host port other than 8080; README shows how to run it with podman and docker
 
 ### v3 (optional)
 
