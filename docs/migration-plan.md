@@ -295,6 +295,19 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [ ] A WebAssembly build of busfactor-rs-core for the browser. The wasm32 build check that M9 keeps leaves this open
     - [ ] Where the history comes from on GitHub Pages: a history file opened from disk, since browsers cannot clone from github.com without a CORS proxy. Also to re-discuss, nothing decided yet: cloning Git repositories in the browser through a CORS proxy, e.g. isomorphic-git's community CORS proxy (cors.isomorphic-git.org)
 
+    Some inputs for discussion:
+    isomorphic-git can run entirely in the browser for both remote and local Git
+    repositories by swapping its abstract filesystem (fs) backend. For remote public
+    repositories on GitHub Pages, isomorphic-git clones the repo into an in-memory
+    virtual filesystem (lightning-fs), requiring a CORS proxy (like the public cors.
+    isomorphic-git.org or a custom Cloudflare Worker) because GitHub's Git endpoints
+    block direct browser requests. For local or private repositories, you can skip
+    cloning and the CORS proxy entirely by connecting isomorphic-git to the browser's
+    File System Access API (showDirectoryPicker) to read a local .git folder
+    directlyoff the user's disk without any data leaving their machine. In both cases,
+    isomorphic-git extracts the commits and file contents in JavaScript and passes them
+    into your core Rust WebAssembly business logic.
+
 ## Sources
 
 - [SOM-Research/busfactor](https://github.com/SOM-Research/busfactor): `bus_factor_metric.py`, `bus_factor_gui.py`, `tool.py`, `js/initIndex.js`
