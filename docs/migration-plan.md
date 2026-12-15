@@ -229,7 +229,7 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 
 - [x] **M5 Fixed mode**
 
-    Done when `--mode fixed` runs end to end and every changed number is explained. Corrections, evaluation and speed are in `docs/fixed-mode.md`.
+    Done when `--mode fixed` runs end to end and every changed number is explained. Corrections and evaluation are in `docs/fixed-mode.md`, speed is in `docs/performance.md`.
 
     - [x] `--mode fixed` with the corrections listed under findings: files at the ref's tip with renames followed, commit order, `.mailmap` with one person per name, only authors as users
     - [x] One ref per run: HEAD by default, or a named ref

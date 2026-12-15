@@ -122,20 +122,3 @@ commit order on `stable/5.2.x`, where backports are committed long after they
 were authored. Example: `django/db/backends/postgresql/compiler.py` passes
 from Simon Charette to Jacob Walls, whose backport was authored in October
 2025 but committed in February 2026.
-
-## Speed (validation step 4)
-
-Release build, cloned from the local mirrors over `file://` (no network), on a
-16-thread Linux machine, 2026-12-15. The old podman pipeline took about 15–20
-minutes for pytest at depth 500.
-
-| Run | Legacy | Fixed |
-| --- | --- | --- |
-| busfactor, full history (18 commits) | 0.2 s | 0.2 s |
-| pytest, depth 500 | 3.7 s | 3.7 s |
-| django, depth 500 | 1.4 s | 1.4 s |
-| pytest, full history | 11.2 s (0 files: Gitana's stop) | 10.6 s |
-| django, full history (33,716 commits) | – | 66.5 s, 460 MB |
-
-Almost all of the time goes to tree diffs while reading commits, which run on
-one thread.

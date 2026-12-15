@@ -16,7 +16,8 @@ server recomputes the bus factor live as the mode, the metric, X or Y change,
 and where other repositories can be entered for the server to clone and read. By default its numbers match the old tool's exactly;
 `--mode fixed` corrects the old tool's quirks and analyzes one ref instead
 (see [fixed mode](./docs/fixed-mode.md)). A [container image](#run-it-in-a-container)
-runs `serve` with nothing but the folders you mount.
+runs `serve` with nothing but the folders you mount. [Performance](./docs/performance.md)
+compares busfactor-rs with the old podman pipeline.
 
 The rewrite follows the [migration plan](./docs/migration-plan.md).
 
