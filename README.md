@@ -136,9 +136,10 @@ podman-compose up --build   # add -d to run it in the background
 podman-compose down         # stop and remove the container
 ```
 Or use the two scripts, as in the old tool's folder: `./start.sh` creates
-`.env` from `.env.example` if it is missing, builds the image, starts the
-container in the background and prints the page's address (`./start.sh --fg`
-keeps it in the foreground); `./stop.sh` runs `podman-compose down`.
+`.env` from `.env.example` if it is missing, builds the image, prints the
+page's address and runs the container in the foreground until Ctrl+C, which
+also removes it (`./start.sh -d` starts it in the background); `./stop.sh`
+runs `podman-compose down`, for `-d` or in case a container was left behind.
 Each URL entered in the page is cloned into a sub-folder of `./clones`
 (its contents are git-ignored), which compose mounts as the server's `--clones` folder: after a
 restart the server reads the clone kept there instead of cloning again, until
