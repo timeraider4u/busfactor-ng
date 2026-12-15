@@ -89,7 +89,11 @@ limits that to the folders you mount. `--listen` takes another address and
 warns when it is not a loopback one: then anyone who can reach the port can
 do the same. The server keeps every history it read in memory until it stops:
 a URL is read again only on "Read again", a local repository when its
-branches, tags or `HEAD` moved.
+branches, tags or `HEAD` moved. URLs are cloned into a temporary directory,
+removed after reading; with `--clones DIR`, each clone stays in a sub-folder
+of DIR, named after the URL, ref and depth (such as
+`github.com_pytest-dev_pytest@origin_9.2.x+depth500/pytest`), and a later
+server reads it from there instead of cloning; "Read again" clones it anew.
 
 ### Run it in a container
 The `Containerfile` builds an image with only the binary: no shell, no git,
@@ -120,6 +124,35 @@ Arguments after the image replace its `serve`, so name the command
 Keep the `127.0.0.1:` in `-p`: without it, every machine that can reach yours
 can use the server. The container prints `http://127.0.0.1:8080/` because it
 cannot see which host port you published; open that one instead.
+
+### Run it with compose
+Instead of the `podman` commands above, `compose.yaml` builds the image and
+runs `serve` with your settings from `.env`, like the old tool's compose setup.
+It needs `podman-compose`; docker does not know its `userns_mode`.
+```bash
+cp .env.example .env        # once; .env is git-ignored, edit it
+podman-compose up --build   # add -d to run it in the background
+# Open http://127.0.0.1:8080/ and enter https:// URLs in the page
+podman-compose down         # stop and remove the container
+```
+Each URL entered in the page is cloned into a sub-folder of `./clones`
+(git-ignored), which compose mounts as the server's `--clones` folder: after a
+restart the server reads the clone kept there instead of cloning again, until
+"Read again" in the page. The container runs as you (`keep-id` maps your user
+to the image's user), so the clones are yours; delete a sub-folder to forget
+that clone.
+
+[`.env.example`](./.env.example) lists every setting, with only the ones
+compose needs enabled: `BUSFACTOR_HOST_ADDRESS` and `BUSFACTOR_HOST_PORT`
+(where the page is reachable, default `127.0.0.1:8080`) and
+`BUSFACTOR_HOST_CLONES` (the clones folder, default `./clones`). Enable
+`BUSFACTOR_MODE`, `BUSFACTOR_METRIC`, `BUSFACTOR_X` or `BUSFACTOR_Y` to change
+the page's initial settings, or `BUSFACTOR_REPO`, `BUSFACTOR_REF` and
+`BUSFACTOR_DEPTH` to read a repository before the page opens, as the old
+setup's `REPO_URL`, `BRANCH_NAME` and `CLONE_DEPTH` did. Listen address, port
+and clones folder inside the container are fixed by `compose.yaml`. Since
+`busfactor-rs` also reads `./.env`, the same file sets native runs in this
+folder.
 
 ### Commands
 | Command | Reads | Writes |
@@ -154,12 +187,14 @@ The JSON files keep the old tool's names and format: `files.json`,
 | `--listen ADDRESS` | `BUSFACTOR_LISTEN` | `127.0.0.1` | `serve`: address to listen on; warns when it is not a loopback address. The container image sets `0.0.0.0` |
 | `--port PORT` | `BUSFACTOR_PORT` | `8730` | `serve`: port to listen on; `0` picks a free one. The container image sets `8080` |
 | `--no-open` | `BUSFACTOR_NO_OPEN` | off | `serve`: do not open the page in the default browser |
+| `--clones DIR` | `BUSFACTOR_CLONES` | a temporary directory | `serve`: keep each URL's clone in a sub-folder of DIR and read it from there, also after a restart, until "Read again". `compose.yaml` sets `/clones` |
 | `--examples N` | – | `3` | `evaluate`: changed results listed per step and level |
 | `--env-file FILE` | `BUSFACTOR_ENV_FILE` | `./.env` if present | Read settings from this file |
 | `-q, --quiet` | – | off | Print only errors (no progress) |
 
-Settings can also go in a `.env` file of `BUSFACTOR_*` lines. The command
-line wins over the environment, the environment over `.env`:
+Settings can also go in a `.env` file of `BUSFACTOR_*` lines
+([`.env.example`](./.env.example) lists them all). The command line wins over
+the environment, the environment over `.env`:
 ```bash
 # .env
 BUSFACTOR_MODE=fixed

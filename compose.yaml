@@ -1,0 +1,37 @@
+# busfactor-rs serve, for podman-compose (see the README):
+#
+#   cp .env.example .env     # once; then edit .env
+#   podman-compose up --build
+#
+# Then open http://127.0.0.1:8080/ (BUSFACTOR_HOST_ADDRESS and
+# BUSFACTOR_HOST_PORT in .env) and enter repository URLs in the page. Each
+# URL is cloned into a sub-folder of ./clones (BUSFACTOR_HOST_CLONES) and
+# read from there again after a restart, until the page's "Read again".
+services:
+  serve:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: busfactor-rs
+    container_name: busfactor-rs
+    # Maps you to the image's user nonroot (65532), so that the container
+    # can write to the mounted folder and the clones there are yours.
+    userns_mode: "keep-id:uid=65532,gid=65532"
+    group_add:
+      - "keep-groups"
+    # The BUSFACTOR_* settings of .env, such as the page's initial mode and
+    # metric, or a repository to show first.
+    env_file:
+      - .env
+    # Fixed for the container; these win over .env.
+    environment:
+      BUSFACTOR_LISTEN: "0.0.0.0"
+      BUSFACTOR_PORT: "8080"
+      BUSFACTOR_NO_OPEN: "true"
+      BUSFACTOR_CLONES: /clones
+    ports:
+      # Keep the address 127.0.0.1: any other lets other machines use the
+      # server.
+      - "${BUSFACTOR_HOST_ADDRESS:-127.0.0.1}:${BUSFACTOR_HOST_PORT:-8080}:8080"
+    volumes:
+      - "${BUSFACTOR_HOST_CLONES:-./clones}:/clones:z"

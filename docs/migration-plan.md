@@ -279,9 +279,14 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Host and Origin checks no longer depend on the port: Host must name 127.0.0.1 or localhost, and a request that changes anything must have an Origin equal to http:// plus its own Host. Tests: a mapped host port is accepted, a page on another localhost port is refused
     - [x] The image prints http://127.0.0.1:8080/ and says to use the published host port instead when it is another one; the container cannot see its host port
     - [x] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container, published on a host port other than 8080; README shows how to run it with podman and docker
-- [ ] **M11 Compose file**
+- [x] **M11 Compose file**
 
-    Details to follow.
+    Done when podman-compose up builds the image and serves the page on the host address and port from .env, and a URL entered in the page is cloned into a sub-folder of the mounted clones folder and read from there again after a restart.
+
+    - [x] compose.yaml (podman-compose, like the old setup): builds the image from the Containerfile, env_file .env, fixes listen address, port 8080, no-open and the clones folder in environment, publishes BUSFACTOR_HOST_ADDRESS:BUSFACTOR_HOST_PORT (default 127.0.0.1:8080), mounts BUSFACTOR_HOST_CLONES (default ./clones) at /clones. userns_mode keep-id:uid=65532,gid=65532 maps the user to the image's nonroot, so the clones are the user's
+    - [x] .env.example lists every setting, only the three compose ones enabled; the local .env and ./clones are git-ignored
+    - [x] serve --clones DIR (BUSFACTOR_CLONES): each URL is cloned into DIR/<URL without scheme and credentials>[@ref][+depthN]/<repo>, via a .partial- folder, and a later server reads that clone instead of cloning; Read again clones it anew. The page says when a kept clone was read. Without --clones, URLs still go to a temporary directory
+    - [x] README: Run it with compose, as an alternative to the podman commands; --clones in the Options table
 
 ### v3 (optional)
 

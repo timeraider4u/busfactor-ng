@@ -21,12 +21,15 @@
 //! Histories are kept in memory while the server runs, each mode's history
 //! resolved once (see [`Analysis`]). A URL is cloned again
 //! only when the page asks to; a local repository is read again when its
-//! branches, tags, `HEAD` or shallow boundary changed.
+//! branches, tags, `HEAD` or shallow boundary changed. With `--clones`, a
+//! URL's clone also stays on disk, in a sub-folder of that directory, and a
+//! later server reads it from there instead of cloning; whoever can use the
+//! server can then also fill that disk.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -68,6 +71,8 @@ pub struct Loaded {
 
 struct Served {
     page: String,
+    /// `--clones`: where URLs' clones are kept.
+    clones: Option<PathBuf>,
     state: Mutex<Histories>,
 }
 
@@ -91,8 +96,16 @@ struct Job {
 enum JobState {
     Starting,
     Cloning(Option<CloneProgress>),
-    Reading { done: usize, total: usize },
-    Done { history: usize, cached: bool },
+    Reading {
+        done: usize,
+        total: usize,
+    },
+    /// `cached`: from memory; `kept`: read from a kept clone.
+    Done {
+        history: usize,
+        cached: bool,
+        kept: bool,
+    },
     Failed(String),
 }
 
@@ -116,8 +129,12 @@ impl Job {
             JobState::Reading { done, total } => json!({
                 "state": "running", "stage": "reading", "done": done, "total": total,
             }),
-            JobState::Done { history, cached } => json!({
-                "state": "done", "history": history, "cached": cached,
+            JobState::Done {
+                history,
+                cached,
+                kept,
+            } => json!({
+                "state": "done", "history": history, "cached": cached, "kept": kept,
             }),
             JobState::Failed(error) => json!({"state": "failed", "error": error}),
         };
@@ -132,7 +149,7 @@ impl Job {
 }
 
 impl Served {
-    fn new(page: String, initial: Option<Loaded>) -> Result<Self> {
+    fn new(page: String, initial: Option<Loaded>, clones: Option<PathBuf>) -> Result<Self> {
         let mut histories = Histories::default();
         if let Some(loaded) = initial {
             histories.files.push(Arc::new(loaded.analysis));
@@ -142,6 +159,7 @@ impl Served {
         }
         Ok(Served {
             page,
+            clones,
             state: Mutex::new(histories),
         })
     }
@@ -159,10 +177,12 @@ impl Served {
 }
 
 /// Serves on `listen` until Ctrl+C or SIGTERM; port 0 picks a free one.
-/// `initial` is the history the page shows first.
+/// `initial` is the history the page shows first; `clones` is where URLs'
+/// clones are kept, if anywhere.
 pub fn run(
     page: String,
     initial: Option<Loaded>,
+    clones: Option<PathBuf>,
     listen: IpAddr,
     port: u16,
     open_browser: bool,
@@ -186,7 +206,7 @@ pub fn run(
         let url = format!("http://{name}:{port}/");
         let app = Router::new()
             .fallback(handle)
-            .with_state(Arc::new(Served::new(page, initial)?));
+            .with_state(Arc::new(Served::new(page, initial, clones)?));
         // On stdout, so that scripts and tests can read the URL.
         println!("Serving at {url}");
         if !listen.is_loopback() {
@@ -489,7 +509,11 @@ fn start_analysis(served: &Arc<Served>, body: &[u8]) -> Response {
     std::thread::spawn(move || {
         let outcome = analyze(&served, id, &request);
         let state = match outcome {
-            Ok((history, cached)) => JobState::Done { history, cached },
+            Ok((history, cached, kept)) => JobState::Done {
+                history,
+                cached,
+                kept,
+            },
             Err(e) => {
                 warn!("{}: {e:#}", request.source.source);
                 JobState::Failed(format!("{e:#}"))
@@ -500,21 +524,26 @@ fn start_analysis(served: &Arc<Served>, body: &[u8]) -> Response {
     json_response(StatusCode::ACCEPTED, &status)
 }
 
-/// The cached history of the request, or a new one; and whether it was
-/// cached.
-fn analyze(served: &Served, id: u64, request: &AnalysisRequest) -> Result<(usize, bool)> {
+/// The cached history of the request, or a new one; whether it was cached,
+/// and whether it was read from a kept clone.
+fn analyze(served: &Served, id: u64, request: &AnalysisRequest) -> Result<(usize, bool, bool)> {
     let key = cache_key(&request.source)?;
     if !request.again {
         if let Some(&index) = served.state().cache.get(&key) {
-            return Ok((index, true));
+            return Ok((index, true, false));
         }
     }
-    let raw = crate::read_all_refs(&request.source, &JobProgress { served, id })?;
+    let (raw, kept) = crate::read_all_refs_kept(
+        &request.source,
+        served.clones.as_deref(),
+        request.again,
+        &JobProgress { served, id },
+    )?;
     let mut state = served.state();
     state.files.push(Arc::new(Analysis::new(raw)));
     let index = state.files.len() - 1;
     state.cache.insert(key, index);
-    Ok((index, false))
+    Ok((index, false, kept))
 }
 
 /// Tells the page how far the analysis is.
@@ -656,7 +685,7 @@ mod tests {
             analysis: Analysis::new(raw),
             source: None,
         };
-        Arc::new(Served::new("page".into(), Some(initial)).expect("no source to key"))
+        Arc::new(Served::new("page".into(), Some(initial), None).expect("no source to key"))
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -970,5 +999,56 @@ mod tests {
         assert_eq!(failed["state"], "failed");
         let error = failed["error"].as_str().expect("an error");
         assert!(error.contains("no-such-branch"), "{error}");
+    }
+
+    #[test]
+    fn keeps_clones_for_later_servers() {
+        let clones = tempfile::tempdir().expect("a temporary directory");
+        let path = Path::new(REPO).canonicalize().expect("this repository");
+        let url = format!("file://{}", path.display());
+        let request = json!({"source": url, "depth": 3});
+        let folder = crate::clone_folder(&url, None, NonZeroU32::new(3));
+        let name = path.file_name().expect("a name").to_owned();
+        let kept_repo = clones.path().join(&folder).join(&name);
+        let server = || {
+            Arc::new(
+                Served::new("page".into(), None, Some(clones.path().to_owned()))
+                    .expect("no source to key"),
+            )
+        };
+
+        let first = server();
+        post(&first, &request);
+        let cloned = wait(&first);
+        assert_eq!(
+            (&cloned["state"], &cloned["kept"]),
+            (&json!("done"), &json!(false)),
+            "{cloned}"
+        );
+        assert!(kept_repo.is_dir(), "no clone in {}", kept_repo.display());
+        let project = first.state().files[0].project().to_owned();
+        assert_eq!(project, name.to_string_lossy());
+
+        // A later server reads the kept clone instead of cloning again.
+        let second = server();
+        post(&second, &request);
+        let reused = wait(&second);
+        assert_eq!(
+            (&reused["kept"], &reused["cached"]),
+            (&json!(true), &json!(false)),
+            "{reused}"
+        );
+        assert_eq!(second.state().files[0].project(), project);
+
+        // Read again clones anew, in place of the kept one.
+        post(&second, &json!({"source": url, "depth": 3, "again": true}));
+        let fresh = wait(&second);
+        assert_eq!(fresh["kept"], false, "{fresh}");
+        let mut folders: Vec<_> = std::fs::read_dir(clones.path())
+            .expect("the clones folder")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        folders.sort();
+        assert_eq!(folders, [std::ffi::OsString::from(&folder)]);
     }
 }

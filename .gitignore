@@ -2,6 +2,10 @@
 *~
 *.bak
 
+# Local settings (copy of .env.example) and the clones of compose.yaml
+/.env
+/clones/
+
 # Ignore output files
 old-busfactor-podman/output
 # but keep output directory itself

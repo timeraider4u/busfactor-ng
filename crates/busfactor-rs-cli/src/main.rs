@@ -123,6 +123,11 @@ struct ServeArgs {
     /// Do not open the page in the default browser.
     #[arg(long, env = "BUSFACTOR_NO_OPEN")]
     no_open: bool,
+    /// Keep each URL's clone in a sub-folder of this directory and read it
+    /// from there again, also after a restart, until the page asks to read
+    /// it again [default: a temporary directory, removed after reading].
+    #[arg(long, value_name = "DIR", env = "BUSFACTOR_CLONES")]
+    clones: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -176,7 +181,7 @@ struct ReportArgs {
     output: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 struct SourceArgs {
     /// Repository URL (https://, ssh://, file://), or path of a local
     /// repository, which is read in place.
@@ -692,7 +697,9 @@ fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
             source: None,
         }),
         (None, Some(source)) => Some(serve::Loaded {
-            analysis: Analysis::new(read_all_refs(&source, ui)?),
+            analysis: Analysis::new(
+                read_all_refs_kept(&source, args.clones.as_deref(), false, ui)?.0,
+            ),
             source: Some(source),
         }),
         (None, None) => None,
@@ -709,13 +716,112 @@ fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
         })),
     });
     let page = report::render_live(&data)?;
-    serve::run(page, initial, args.listen, args.port, !args.no_open)
+    serve::run(
+        page,
+        initial,
+        args.clones,
+        args.listen,
+        args.port,
+        !args.no_open,
+    )
 }
 
 /// Every branch and tag, so that one history serves both modes.
 fn read_all_refs(source: &SourceArgs, ui: &dyn Progress) -> Result<RawHistory> {
     let repo = open_source(source, true, ui)?;
     read_history(&repo.path, source.reference.as_deref(), Refs::All, ui)
+}
+
+/// [`read_all_refs`] for `serve --clones`: a URL is cloned into a
+/// sub-folder of `clones` ([`clone_folder`]) and read from there on later
+/// calls, until `again` clones it anew. Also says whether a kept clone was
+/// read. Local repositories and `--clone-dir` are read as without `clones`.
+fn read_all_refs_kept(
+    source: &SourceArgs,
+    clones: Option<&Path>,
+    again: bool,
+    ui: &dyn Progress,
+) -> Result<(RawHistory, bool)> {
+    let Some(clones) =
+        clones.filter(|_| source.clone_dir.is_none() && !Path::new(&source.source).exists())
+    else {
+        return Ok((read_all_refs(source, ui)?, false));
+    };
+    let folder = clone_folder(&source.source, source.reference.as_deref(), source.depth);
+    let kept = clones.join(&folder);
+    let name = repo_name(&source.source);
+    let reused = !again && kept.join(name).exists();
+    if reused {
+        info!("Reading the kept clone in {}", kept.display());
+    } else {
+        // Cloned beside it first, so that a clone cut short is never taken
+        // for a kept one.
+        let partial = clones.join(format!(".partial-{folder}"));
+        remove_dir_if_present(&partial)?;
+        fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
+        let clone = SourceArgs {
+            clone_dir: Some(partial.join(name)),
+            ..source.clone()
+        };
+        open_source(&clone, true, ui)?;
+        remove_dir_if_present(&kept)?;
+        fs::rename(&partial, &kept)
+            .with_context(|| format!("moving {} to {}", partial.display(), kept.display()))?;
+        info!("Kept the clone in {}", kept.display());
+    }
+    let raw = read_history(&kept.join(name), source.reference.as_deref(), Refs::All, ui)?;
+    Ok((raw, reused))
+}
+
+fn remove_dir_if_present(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The sub-folder of `serve --clones` for a URL, ref and depth: the URL
+/// without scheme, credentials and `.git`, then `@` and the ref, then
+/// `+depth` and the depth, each character other than a letter, digit, `.`,
+/// `-` or `_` replaced by `_`. Such as
+/// `github.com_pytest-dev_pytest@origin_9.2.x+depth500`.
+fn clone_folder(url: &str, reference: Option<&str>, depth: Option<NonZeroU32>) -> String {
+    let clean = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // Credentials (user:token@host, or git@ of host:path) never go into a
+    // folder name.
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..host_end].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    // No hidden folder, which .partial- folders are, and never `.` or `..`;
+    // file:///path starts with `_` otherwise.
+    let mut folder = clean(rest).trim_start_matches(['.', '_']).to_owned();
+    if folder.is_empty() {
+        folder = "repo".into();
+    }
+    if let Some(reference) = reference {
+        folder = format!("{folder}@{}", clean(reference));
+    }
+    if let Some(depth) = depth {
+        folder = format!("{folder}+depth{depth}");
+    }
+    folder
 }
 
 /// A history file's bytes: gzip-compressed JSON.
@@ -749,7 +855,33 @@ fn export(args: ExportArgs, mode: Mode, ui: &Ui) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::repo_name;
+    use std::num::NonZeroU32;
+
+    use super::{clone_folder, repo_name};
+
+    #[test]
+    fn clone_folders_from_urls() {
+        assert_eq!(
+            clone_folder(
+                "https://github.com/pytest-dev/pytest.git",
+                Some("origin/9.2.x"),
+                NonZeroU32::new(500)
+            ),
+            "github.com_pytest-dev_pytest@origin_9.2.x+depth500"
+        );
+        assert_eq!(
+            clone_folder("https://user:secret@example.org/a/b/", None, None),
+            "example.org_a_b"
+        );
+        assert_eq!(
+            clone_folder("git@github.com:org/tool.git", Some("v1.0"), None),
+            "github.com_org_tool@v1.0"
+        );
+        assert_eq!(clone_folder("https://x.org/a@b", None, None), "x.org_a_b");
+        assert_eq!(clone_folder("file:///srv/x.git", None, None), "srv_x");
+        assert_eq!(clone_folder("file:///../", None, None), "repo");
+        assert_eq!(clone_folder("..", None, None), "repo");
+    }
 
     #[test]
     fn repo_names_from_urls() {

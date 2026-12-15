@@ -151,9 +151,11 @@ async function analyze(again) {
     }
     const from = status.cached
       ? " Read earlier: this server keeps every history it read."
-      : ` Read in ${Math.round(status.seconds)} s.`;
+      : status.kept
+        ? ` Read in ${Math.round(status.seconds)} s from the clone kept earlier.`
+        : ` Read in ${Math.round(status.seconds)} s.`;
     await show(status.history, from);
-    $("again").hidden = !status.cached;
+    $("again").hidden = !(status.cached || status.kept);
     return status;
   } finally {
     $("progress").hidden = true;
