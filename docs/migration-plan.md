@@ -220,12 +220,12 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] `.env` configuration
     - [x] Progress output
     - [x] django's truncated baseline accepted as an explained difference: its 135 files match exactly (see findings)
-- [ ] **M4 HTML report**
+- [x] **M4 HTML report**
 
     Done when every number in the report matches the JSON output. Release v1.0.
 
-    - [ ] One self-contained file with plain SVG
-    - [ ] Views as plain JS modules that take result data, so v2 reuses them
+    - [x] One self-contained file with plain SVG
+    - [x] Views as plain JS modules that take result data, so v2 reuses them
 
 ### v1.1: fixed mode
 

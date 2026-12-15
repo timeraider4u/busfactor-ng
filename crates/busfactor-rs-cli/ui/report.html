@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="busfactor-rs {{ version }}">
+<title>Bus factor of {{ project }}</title>
+<style>
+{{ style }}
+</style>
+</head>
+<body>
+<header>
+  <div class="intro">
+    <h1>Bus factor of <span id="project">{{ project }}</span></h1>
+    <p id="settings" class="settings"></p>
+    <div id="summary" class="summary"></div>
+  </div>
+  <div class="factor-box">
+    <span class="factor-label">Bus factor</span>
+    <span id="factor" class="factor"></span>
+    <button type="button" id="hit" aria-pressed="false">Hit by a bus</button>
+    <button type="button" id="reset" class="secondary" hidden>Bring everyone back</button>
+  </div>
+</header>
+<p id="hit-status" class="hit-status" aria-live="polite"></p>
+<noscript><p>This report needs JavaScript to draw its charts.</p></noscript>
+<main>
+  <section class="wide">
+    <h2>Users</h2>
+    <div id="users"></div>
+  </section>
+  <div class="elements">
+    <div id="legend"></div>
+    <section data-kind="refs"><h2>Branches and tags <span id="refs-count" class="count"></span></h2><div id="refs"></div></section>
+    <section data-kind="dirs"><h2>Directories <span id="dirs-count" class="count"></span></h2><div id="dirs" class="scroll"></div></section>
+    <section data-kind="files"><h2>Files <span id="files-count" class="count"></span></h2><div id="files" class="scroll"></div></section>
+    <section data-kind="exts"><h2>Extensions <span id="exts-count" class="count"></span></h2><div id="exts"></div></section>
+  </div>
+  <aside>
+    <h2>Details</h2>
+    <div id="details"></div>
+  </aside>
+</main>
+<footer>Written by busfactor-rs {{ version }}.</footer>
+<script type="application/json" id="busfactor-data">{{ data }}</script>
+<script type="module">
+{{ script }}
+</script>
+</body>
+</html>

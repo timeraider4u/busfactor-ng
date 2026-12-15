@@ -89,3 +89,68 @@ fn env_file_option_reads_another_file() {
         .assert()
         .success();
 }
+
+/// The data a report embeds: the JSON output files by name, and the
+/// settings.
+fn report_data(html: &str) -> serde_json::Value {
+    let start = r#"<script type="application/json" id="busfactor-data">"#;
+    let from = html.find(start).expect("data element") + start.len();
+    let len = html[from..].find("</script>").expect("end of data");
+    serde_json::from_str(&html[from..from + len]).unwrap()
+}
+
+fn fixture_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/busfactor")
+}
+
+#[test]
+fn report_holds_exactly_the_json_output() {
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report-compute");
+    let _ = std::fs::remove_dir_all(&out);
+    Command::cargo_bin("busfactor-rs")
+        .unwrap()
+        .env_remove("BUSFACTOR_ENV_FILE")
+        .args(["--quiet", "compute", "--legacy-json"])
+        .arg(fixture_dir().join("repo_data.json"))
+        .arg("-o")
+        .arg(&out)
+        .args(["-x", "0.25"])
+        .assert()
+        .success();
+    let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+    assert!(html.contains("<title>Bus factor of target_repo</title>"));
+    let data = report_data(&html);
+    let outputs = data["outputs"].as_object().unwrap();
+    assert_eq!(outputs.len(), busfactor_rs_core::legacy::OUTPUT_FILES.len());
+    for (name, embedded) in outputs {
+        let text = std::fs::read_to_string(out.join(name)).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(embedded, &written, "{name}");
+    }
+    assert_eq!(
+        data["settings"],
+        serde_json::json!({"metric": "last_change", "x": 0.25, "y": 0.5})
+    );
+}
+
+#[test]
+fn report_command_reads_old_output_without_references() {
+    let html = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report-old.html");
+    Command::cargo_bin("busfactor-rs")
+        .unwrap()
+        .env_remove("BUSFACTOR_ENV_FILE")
+        .args(["--quiet", "report"])
+        .arg(fixture_dir())
+        .arg("-o")
+        .arg(&html)
+        .assert()
+        .success();
+    let data = report_data(&std::fs::read_to_string(&html).unwrap());
+    let outputs = data["outputs"].as_object().unwrap();
+    assert!(!outputs.contains_key(".references.json"));
+    let files: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_dir().join("files.json")).unwrap())
+            .unwrap();
+    assert_eq!(outputs["files.json"], files);
+    assert!(data["settings"].is_null());
+}

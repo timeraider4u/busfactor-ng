@@ -160,6 +160,19 @@ pub fn read_repo_data(text: &str) -> Result<History, LegacyError> {
     builder.map(|(b, ..)| b.build()).ok_or(LegacyError::Empty)
 }
 
+/// The names of the old tool's output files, in the order
+/// [`output_files`] returns them. The old tool's own runs lack
+/// `.references.json`.
+pub const OUTPUT_FILES: [&str; 7] = [
+    ".references.json",
+    "dirs.json",
+    "files.json",
+    "exts.json",
+    "user_relevance.json",
+    "extension_relevance.json",
+    "project_info.json",
+];
+
 /// The old tool's output files, by name, as `simplejson` wrote them
 /// (`", "`/`": "` separators, ASCII only, Python float repr).
 pub fn output_files(history: &History, results: &Results) -> Vec<(&'static str, String)> {
@@ -200,35 +213,21 @@ pub fn output_files(history: &History, results: &Results) -> Vec<(&'static str, 
         })
         .collect();
 
-    vec![
-        (
-            ".references.json",
-            dump("references", &groups(&results.refs, "ref", None)),
+    let contents = [
+        dump("references", &groups(&results.refs, "ref", None)),
+        dump("dirs", &groups(&results.dirs, "dir", Some(reference))),
+        dump("files", &files),
+        dump("exts", &groups(&results.exts, "ext", None)),
+        dump("user_relevance", &users),
+        dump("extension_relevance", &extensions),
+        dump(
+            "project_info",
+            &ProjectOut {
+                name: &history.project,
+            },
         ),
-        (
-            "dirs.json",
-            dump("dirs", &groups(&results.dirs, "dir", Some(reference))),
-        ),
-        ("files.json", dump("files", &files)),
-        (
-            "exts.json",
-            dump("exts", &groups(&results.exts, "ext", None)),
-        ),
-        ("user_relevance.json", dump("user_relevance", &users)),
-        (
-            "extension_relevance.json",
-            dump("extension_relevance", &extensions),
-        ),
-        (
-            "project_info.json",
-            dump(
-                "project_info",
-                &ProjectOut {
-                    name: &history.project,
-                },
-            ),
-        ),
-    ]
+    ];
+    OUTPUT_FILES.into_iter().zip(contents).collect()
 }
 
 fn groups<'a>(

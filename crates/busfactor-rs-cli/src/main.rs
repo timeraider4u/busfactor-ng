@@ -1,4 +1,4 @@
-//! `busfactor-rs` command-line tool. The HTML report arrives with M4.
+//! `busfactor-rs` command-line tool.
 //!
 //! Options can also come from `BUSFACTOR_*` environment variables and from a
 //! `.env` file (D13). Precedence: command line, environment, `.env`,
@@ -20,6 +20,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use tracing::info;
 
+mod report;
+
 /// Bus factor analysis of git repositories.
 #[derive(Debug, Parser)]
 #[command(name = "busfactor-rs", version, about)]
@@ -37,11 +39,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Analyze a repository and write the old tool's JSON files.
+    /// Analyze a repository and write the old tool's JSON files and an HTML
+    /// report.
     Analyze(AnalyzeArgs),
     /// Compute the bus factor from Gitana's repo_data.json and write the old
-    /// tool's JSON files.
+    /// tool's JSON files and an HTML report.
     Compute(ComputeArgs),
+    /// Write the HTML report for a directory of the old tool's JSON files,
+    /// such as the old tool's own output.
+    Report(ReportArgs),
     /// Write a repository's history as Gitana's repo_data.json, for checking
     /// against the old tool.
     Export(ExportArgs),
@@ -75,6 +81,16 @@ struct ExportArgs {
     /// Where to write repo_data.json.
     #[arg(long, value_name = "FILE", env = "BUSFACTOR_LEGACY_JSON")]
     legacy_json: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ReportArgs {
+    /// Directory with the JSON files.
+    #[arg(value_name = "DIR")]
+    input: PathBuf,
+    /// Where to write the report [default: report.html in DIR].
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -113,7 +129,7 @@ struct MetricArgs {
 
 #[derive(Debug, Args)]
 struct OutputArgs {
-    /// Directory for the JSON files; created if missing.
+    /// Directory for the JSON files and report.html; created if missing.
     #[arg(short, long, value_name = "DIR", env = "BUSFACTOR_OUTPUT")]
     output: PathBuf,
 }
@@ -177,6 +193,7 @@ fn main() -> Result<()> {
         Command::Analyze(args) => analyze(args, &ui),
         Command::Compute(args) => compute(args),
         Command::Export(args) => export(args, &ui),
+        Command::Report(args) => write_report(args),
     }
 }
 
@@ -316,15 +333,50 @@ fn write_results(
 ) -> Result<()> {
     let results = metric::compute(history, params);
     fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
-    for (name, content) in legacy::output_files(history, &results) {
+    let files = legacy::output_files(history, &results);
+    for (name, content) in &files {
         let path = output.join(name);
         fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     }
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, c)| (*n, c.as_str())).collect();
+    let page = report::render(&history.project, &files, Some(params))?;
+    let path = output.join(report::FILE_NAME);
+    fs::write(&path, page).with_context(|| format!("writing {}", path.display()))?;
     info!(
         "Wrote the bus factor of {} files to {}",
         history.files.len(),
         output.display()
     );
+    Ok(())
+}
+
+fn write_report(args: ReportArgs) -> Result<()> {
+    let mut files = Vec::new();
+    for name in legacy::OUTPUT_FILES {
+        let path = args.input.join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => files.push((name, text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == ".references.json" => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    let project_info = files
+        .iter()
+        .find(|(name, _)| *name == "project_info.json")
+        .map(|(_, text)| text.as_str())
+        .expect("read above");
+    let project: serde_json::Value = serde_json::from_str(project_info)
+        .with_context(|| format!("parsing {}", args.input.join("project_info.json").display()))?;
+    let project = project["project_info"]["name"]
+        .as_str()
+        .context("project_info.json has no project_info.name")?;
+    let files: Vec<(&str, &str)> = files.iter().map(|(n, c)| (*n, c.as_str())).collect();
+    let page = report::render(project, &files, None)?;
+    let path = args
+        .output
+        .unwrap_or_else(|| args.input.join(report::FILE_NAME));
+    fs::write(&path, page).with_context(|| format!("writing {}", path.display()))?;
+    info!("Wrote {}", path.display());
     Ok(())
 }
 
