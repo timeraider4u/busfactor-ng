@@ -14,8 +14,14 @@ services:
       dockerfile: Containerfile
     image: busfactor-rs
     container_name: busfactor-rs
-    # Maps you to the image's user nonroot (65532), so that the container
-    # can write to the mounted folder and the clones there are yours.
+    # Runs the server as you, so that it can write to the mounted folder and
+    # the clones there are yours. 65532 is not a host id: it is the user and
+    # group nonroot inside the image, which the Containerfile's base image
+    # gcr.io/distroless/cc-debian13:nonroot sets (USER 65532). keep-id maps
+    # your own host user, whatever its id, onto that container user. Plain
+    # keep-id, as in the old setup, is not enough: it runs as you only when
+    # the image sets no USER (the old images did not); here nonroot would
+    # stay and get an unused host id that cannot write to ./clones.
     userns_mode: "keep-id:uid=65532,gid=65532"
     group_add:
       - "keep-groups"

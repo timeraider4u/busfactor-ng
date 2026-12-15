@@ -138,9 +138,11 @@ podman-compose down         # stop and remove the container
 Each URL entered in the page is cloned into a sub-folder of `./clones`
 (its contents are git-ignored), which compose mounts as the server's `--clones` folder: after a
 restart the server reads the clone kept there instead of cloning again, until
-"Read again" in the page. The container runs as you (`keep-id` maps your user
-to the image's user), so the clones are yours; delete a sub-folder to forget
-that clone.
+"Read again" in the page. The container runs as you, so the clones are yours;
+delete a sub-folder to forget that clone. For that, `compose.yaml` sets
+`userns_mode: "keep-id:uid=65532,gid=65532"`: 65532 is not an id of your
+machine but the image's user `nonroot`, which its distroless base image
+defines, and `keep-id` maps your own user, whatever its id, onto it.
 
 [`.env.example`](./.env.example) lists every setting, with only the ones
 compose needs enabled: `BUSFACTOR_HOST_ADDRESS` and `BUSFACTOR_HOST_PORT`
