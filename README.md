@@ -135,6 +135,10 @@ podman-compose up --build   # add -d to run it in the background
 # Open http://127.0.0.1:8080/ and enter https:// URLs in the page
 podman-compose down         # stop and remove the container
 ```
+Or use the two scripts, as in the old tool's folder: `./start.sh` creates
+`.env` from `.env.example` if it is missing, builds the image, starts the
+container in the background and prints the page's address (`./start.sh --fg`
+keeps it in the foreground); `./stop.sh` runs `podman-compose down`.
 Each URL entered in the page is cloned into a sub-folder of `./clones`
 (its contents are git-ignored), which compose mounts as the server's `--clones` folder: after a
 restart the server reads the clone kept there instead of cloning again, until
