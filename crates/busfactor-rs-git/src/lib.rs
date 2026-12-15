@@ -17,7 +17,8 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use busfactor_rs_core::history::{
     ChangeKind, Commit, Identity, PathChange, RawCommit, RawHistory, RefId,
@@ -69,9 +70,80 @@ pub struct CloneOptions {
     pub tags: bool,
 }
 
+/// What a running clone is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneProgress {
+    /// gix's name for the current task, such as "read pack".
+    pub task: String,
+    /// Steps done, such as objects received.
+    pub done: usize,
+    /// Steps in all, when known.
+    pub total: Option<usize>,
+    /// `done` (and `total`) with their unit, such as "1.2 MB" or "5 of 10".
+    pub amount: String,
+}
+
+/// How often [`clone_with_progress`] reports.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Clones `url` into `dest` without checking out files; `extract` reads
 /// the result.
 pub fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(), Error> {
+    clone_with_progress(url, dest, options, &mut |_| {})
+}
+
+/// [`clone`], calling `progress` about every 100 ms with the task gix is
+/// working on.
+pub fn clone_with_progress(
+    url: &str,
+    dest: &Path,
+    options: &CloneOptions,
+    progress: &mut dyn FnMut(&CloneProgress),
+) -> Result<(), Error> {
+    use gix::progress::prodash::tree::Root;
+
+    let root = Root::new();
+    let item = root.add_child("clone");
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(move || fetch(url, dest, options, item));
+        let mut tasks = Vec::new();
+        let mut last = None;
+        while !fetch.is_finished() {
+            std::thread::sleep(PROGRESS_INTERVAL);
+            root.sorted_snapshot(&mut tasks);
+            // The newest task that counts something.
+            let current = tasks.iter().rev().find_map(|(_, task)| {
+                let value = task.progress.as_ref()?;
+                let done = value.step.load(Ordering::Relaxed);
+                let amount = match &value.unit {
+                    Some(unit) => unit.display(done, value.done_at, None).to_string(),
+                    None => match value.done_at {
+                        Some(total) => format!("{done} of {total}"),
+                        None => done.to_string(),
+                    },
+                };
+                Some(CloneProgress {
+                    task: task.name.clone(),
+                    done,
+                    total: value.done_at,
+                    amount,
+                })
+            });
+            if let Some(step) = current.as_ref().filter(|_| current != last) {
+                progress(step);
+                last = current;
+            }
+        }
+        fetch.join().expect("the clone thread does not panic")
+    })
+}
+
+fn fetch(
+    url: &str,
+    dest: &Path,
+    options: &CloneOptions,
+    progress: impl gix::NestedProgress + 'static,
+) -> Result<(), Error> {
     use gix::remote::Direction;
     use gix::remote::fetch::{Shallow, Tags};
 
@@ -99,7 +171,7 @@ pub fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(), Error
     });
     let interrupt = AtomicBool::new(false);
     let (repo, _) = prepare
-        .fetch_only(gix::progress::Discard, &interrupt)
+        .fetch_only(progress, &interrupt)
         .context(|| format!("fetching {url}"))?;
     drop(repo);
     Ok(())
@@ -119,6 +191,37 @@ pub enum Refs {
     /// Only the analyzed ref (fixed mode): any revision git understands,
     /// `HEAD` by default.
     One,
+}
+
+/// A number that changes when a branch, a tag, `HEAD` or the shallow
+/// boundary of the repository at `path` changes, and with them what
+/// [`extract_with_progress`] would read.
+pub fn refs_fingerprint(path: &Path) -> Result<u64, Error> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let shown = path.display().to_string();
+    let repo = gix::open(path).context(|| format!("opening {shown}"))?;
+    let mut hasher = DefaultHasher::new();
+    let platform = repo.references().context(|| "listing refs".into())?;
+    for reference in platform.all().context(|| "listing refs".into())? {
+        let reference = reference.map_err(|e| Error::Git {
+            context: "listing refs".into(),
+            source: e,
+        })?;
+        reference.name().as_bstr().hash(&mut hasher);
+        format!("{:?}", reference.target()).hash(&mut hasher);
+    }
+    if let Ok(head) = repo.head_ref() {
+        head.map(|h| h.name().as_bstr().to_owned())
+            .hash(&mut hasher);
+    }
+    let shallow = repo
+        .shallow_commits()
+        .context(|| "reading .git/shallow".into())?;
+    if let Some(commits) = shallow {
+        commits.iter().for_each(|c| c.hash(&mut hasher));
+    }
+    Ok(hasher.finish())
 }
 
 /// Reads every ref of the repository at `path`, Gitana's way.
@@ -294,16 +397,20 @@ fn list_refs(repo: &Repository) -> Result<Vec<(String, ObjectId)>, Error> {
     Ok(refs)
 }
 
-/// `origin/HEAD`'s target, e.g. `origin/main`; for a repository without
-/// remote-tracking branches, the branch `HEAD` is on.
+/// `origin/HEAD`'s target, e.g. `origin/main`. When `origin/HEAD` is not
+/// symbolic, as in gix's clones, the branch `HEAD` is on: in a clone that is
+/// the remote's default, `origin/<branch>`; without remote-tracking branches,
+/// the local branch itself.
 fn default_ref(repo: &Repository, refs: &[(String, ObjectId)]) -> Option<String> {
     let short = |r: gix::Reference<'_>| -> Option<String> {
         let name = r.target().try_name()?.as_bstr().to_str_lossy().into_owned();
-        let name = name
-            .strip_prefix("refs/remotes/")
-            .or_else(|| name.strip_prefix("refs/heads/"))?
-            .to_owned();
-        refs.iter().any(|(n, _)| *n == name).then_some(name)
+        let candidates = match name.strip_prefix("refs/heads/") {
+            Some(branch) => vec![branch.to_owned(), format!("origin/{branch}")],
+            None => vec![name.strip_prefix("refs/remotes/")?.to_owned()],
+        };
+        candidates
+            .into_iter()
+            .find(|c| refs.iter().any(|(n, _)| n == c))
     };
     repo.find_reference("refs/remotes/origin/HEAD")
         .ok()

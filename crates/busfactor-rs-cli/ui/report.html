@@ -9,11 +9,17 @@
 {{ style }}
 </style>
 </head>
-<body>
+<body{% if live %} class="empty"{% endif %}>
 <header>
   <div class="intro">
     <h1>Bus factor of <span id="project">{{ project }}</span></h1>
 {% if live %}
+    <form id="analyze" class="controls analyze" autocomplete="off">
+      <label class="source">Repository <input id="source" type="text" placeholder="URL, or path on this machine" spellcheck="false"></label>
+      <label>Ref <input id="ref" type="text" placeholder="default" spellcheck="false" title="Empty: origin/HEAD's target"></label>
+      <label>Depth <input id="depth" type="number" min="1" step="1" placeholder="all" title="Clone only this many commits of each ref (URLs only)"></label>
+      <span><button type="submit" id="analyze-button">Analyze</button></span>
+    </form>
     <form id="controls" class="controls" autocomplete="off">
       <label>Mode <select id="mode"></select></label>
       <label>Metric <select id="metric"></select></label>
@@ -21,7 +27,11 @@
       <label>Y <input id="y" type="number" min="0" max="1" step="0.05" required></label>
       <label class="file">History file <input id="history-file" type="file" accept=".gz,.json"></label>
     </form>
-    <p id="status" class="status" aria-live="polite">Loading…</p>
+    <div class="status-line">
+      <progress id="progress" hidden></progress>
+      <p id="status" class="status" aria-live="polite">Loading…</p>
+      <span><button type="button" id="again" class="secondary" hidden>Read again</button></span>
+    </div>
 {% else %}
     <p id="settings" class="settings"></p>
 {% endif %}

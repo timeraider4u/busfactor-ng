@@ -247,3 +247,49 @@ fn a_repository_without_remotes_uses_its_local_branches() {
     assert_eq!(raw.refs, ["other", "trunk", "v1"]);
     assert_eq!(raw.ref_name(raw.reference), "trunk");
 }
+
+#[test]
+fn refs_fingerprint_changes_with_the_refs_only() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-fingerprint");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    sample_repo(&dir);
+    let fingerprint = || busfactor_rs_git::refs_fingerprint(&dir).unwrap();
+    let first = fingerprint();
+    // The working tree does not count.
+    std::fs::write(dir.join("loose.txt"), "x\n").unwrap();
+    assert_eq!(fingerprint(), first);
+
+    git(&dir, &["tag", "v2"], ANN, 6);
+    let tagged = fingerprint();
+    assert_ne!(tagged, first);
+    git(&dir, &["add", "loose.txt"], ANN, 6);
+    git(&dir, &["commit", "-q", "-m", "c6"], ANN, 6);
+    let committed = fingerprint();
+    assert_ne!(committed, tagged);
+    git(&dir, &["checkout", "-q", "side"], ANN, 6);
+    assert_ne!(fingerprint(), committed);
+}
+
+#[test]
+fn clone_reports_progress_and_finds_the_default_branch() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-clone-progress");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("origin")).unwrap();
+    sample_repo(&dir.join("origin"));
+    let url = format!("file://{}", dir.join("origin").display());
+    let mut steps = Vec::new();
+    busfactor_rs_git::clone_with_progress(
+        &url,
+        &dir.join("clone"),
+        &Default::default(),
+        &mut |step| steps.push(step.clone()),
+    )
+    .unwrap();
+    // gix writes origin/HEAD as a plain ref; HEAD names the default branch.
+    let raw = busfactor_rs_git::extract(&dir.join("clone"), None).unwrap();
+    assert_eq!(raw.refs, ["origin/main", "origin/side"]);
+    assert_eq!(raw.ref_name(raw.reference), "origin/main");
+    // A clone this small may end before the first report; none is made up.
+    assert!(steps.iter().all(|s| s.total.is_none_or(|t| s.done <= t)));
+}

@@ -256,10 +256,13 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Localhost only, no token: a plain URL. Requests whose Host is not 127.0.0.1 or localhost are refused, and requests that change anything must come from the page's own Origin
     - [x] Opens the default browser and loads a history file, or reads every branch and tag of a repository itself; the page can also open another history file from disk
     - [x] Recomputes live when the mode, the metric, X or Y change; removed users and the selection stay. In scripts/check.sh, headless Firefox steps through every mode and metric on the page, which must show the bus factor and file count of compute (pytest at depth 500)
-- [ ] **M8 Analyze from the page**
-    - [ ] Enter a path or URL
-    - [ ] The server clones and extracts with progress shown
-    - [ ] Caches histories
+- [x] **M8 Analyze from the page**
+
+    Done when a repository entered on the page shows the same numbers as `compute`, and entering it again takes it from the cache.
+
+    - [x] Enter a path or URL, with an optional ref and depth; serve without a repository starts with this form
+    - [x] The server clones and extracts with progress shown: gix's current clone step (such as "decompressing 92.2MB"), then the commits read. Accepted risk: any user of the machine can make the server clone or read repositories as the user running it, until the container image (M9) isolates it
+    - [x] Caches histories in memory while the server runs: a URL until "Read again", a local repository until its branches, tags or HEAD move. In scripts/check.sh the page enters pytest at depth 500 twice, and the second time must come from the cache
 - [ ] **M9 Container image** (optional)
 
 ### v3 (optional)

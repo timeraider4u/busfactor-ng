@@ -60,10 +60,11 @@ pub fn render(project: &str, outputs: &[(&str, &str)], params: Option<&Params>) 
 }
 
 /// The page of `serve`: the controls instead of the settings line, and
-/// `js/serve.js` as its script. `data` holds the initial settings and the
-/// names of the modes and metrics.
-pub fn render_live(project: &str, data: &serde_json::Value) -> Result<String> {
-    page(project, &data.to_string(), true)
+/// `js/serve.js` as its script. `data` holds the initial settings, the
+/// names of the modes and metrics and the path of the first history, if
+/// any; the page names the project once it has read a history.
+pub fn render_live(data: &serde_json::Value) -> Result<String> {
+    page("a repository", &data.to_string(), true)
 }
 
 fn page(project: &str, data: &str, live: bool) -> Result<String> {

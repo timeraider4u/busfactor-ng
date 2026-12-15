@@ -330,18 +330,19 @@ fn serve_answers_only_to_its_own_host_and_origin() {
         "{head}"
     );
     assert!(String::from_utf8(body).unwrap().contains("js/serve.js"));
-    let (head, body) = get("/history", &format!("127.0.0.1:{port}"));
+    let (head, body) = get("/histories/0", &format!("127.0.0.1:{port}"));
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, std::fs::read(&history).unwrap());
     // DNS rebinding: another name that resolves to 127.0.0.1.
-    let (head, _) = get("/history", &format!("rebind.example:{port}"));
+    let (head, _) = get("/histories/0", &format!("rebind.example:{port}"));
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     // Another site posting to the server.
     let (head, _) = http(
         port,
         &format!(
-            "POST / HTTP/1.1\r\nHost: {own}\r\nOrigin: http://evil.example\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /analysis HTTP/1.1\r\nHost: {own}\r\nOrigin: http://evil.example\r\n\
+             Content-Type: application/json\r\nContent-Length: 14\r\n\
+             Connection: close\r\n\r\n{{\"source\":\".\"}}"
         ),
     );
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");

@@ -4,6 +4,7 @@
 //! `.env` file (D13). Precedence: command line, environment, `.env`,
 //! defaults.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use busfactor_rs_core::history::{self, History, RawHistory};
 use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
 use busfactor_rs_core::{compat, legacy};
-use busfactor_rs_git::{CloneOptions, Refs};
+use busfactor_rs_git::{CloneOptions, CloneProgress, Refs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use tracing::{info, warn};
@@ -61,7 +62,8 @@ enum Command {
     /// the old tool.
     Export(ExportArgs),
     /// Open a page on 127.0.0.1 that recomputes the bus factor in the browser
-    /// whenever the mode, the metric, X or Y change.
+    /// whenever the mode, the metric, X or Y change. The page can ask for
+    /// other repositories; without one here, it starts with that question.
     Serve(ServeArgs),
     /// Go from legacy to fixed mode one correction at a time and print, as
     /// Markdown, how many results each correction changes. Ignores --mode.
@@ -80,6 +82,8 @@ struct EvaluateArgs {
 }
 
 #[derive(Debug, Args)]
+// Without a repository, the page asks for one.
+#[command(mut_arg("source", |a| a.required(false)))]
 struct ServeArgs {
     #[command(flatten)]
     source: Option<SourceArgs>,
@@ -279,7 +283,7 @@ fn main() -> Result<()> {
             tracing::Level::INFO
         })
         .init();
-    let ui = Ui { quiet: cli.quiet };
+    let ui = Ui::new(cli.quiet);
     let mode = cli.mode;
     match cli.command {
         Command::Analyze(args) => analyze(args, mode, &ui),
@@ -320,46 +324,97 @@ fn load_env_file() -> Result<()> {
     Ok(())
 }
 
+/// Where cloning and reading a repository report how far they are: the
+/// terminal, or the page of `serve`.
+trait Progress {
+    /// A clone of `url` starts.
+    fn cloning(&self, url: &str);
+    /// The clone is at this step.
+    fn clone_step(&self, step: &CloneProgress);
+    /// `done` of `total` commits are read.
+    fn reading(&self, done: usize, total: usize);
+    /// The clone or the reading is over.
+    fn finish(&self);
+}
+
 /// Progress display on stderr; hidden with `--quiet` or without a terminal.
 struct Ui {
     quiet: bool,
+    shown: RefCell<Option<(ProgressBar, String)>>,
 }
 
 impl Ui {
-    fn spinner(&self, message: String) -> ProgressBar {
-        let bar = if self.quiet {
-            ProgressBar::hidden()
-        } else {
-            ProgressBar::new_spinner()
-        };
-        bar.set_style(ProgressStyle::with_template("{spinner} {msg} {elapsed}").expect("valid"));
-        bar.set_message(message);
-        bar.enable_steady_tick(Duration::from_millis(120));
-        bar
+    fn new(quiet: bool) -> Self {
+        Ui {
+            quiet,
+            shown: RefCell::new(None),
+        }
     }
 
-    fn bar(&self, message: &'static str) -> ProgressBar {
-        let bar = if self.quiet {
-            ProgressBar::hidden()
-        } else {
-            ProgressBar::new(0)
-        };
+    fn show(&self, bar: ProgressBar, style: &str, message: String) {
         bar.set_style(
-            ProgressStyle::with_template("{msg} [{bar:30}] {pos}/{len} {elapsed}")
+            ProgressStyle::with_template(style)
                 .expect("valid")
                 .progress_chars("=> "),
         );
-        bar.set_message(message);
-        bar
+        bar.set_message(message.clone());
+        self.finish();
+        *self.shown.borrow_mut() = Some((bar, message));
+    }
+
+    fn hidden_or(&self, bar: impl FnOnce() -> ProgressBar) -> ProgressBar {
+        if self.quiet {
+            ProgressBar::hidden()
+        } else {
+            bar()
+        }
     }
 }
+
+impl Progress for Ui {
+    fn cloning(&self, url: &str) {
+        let bar = self.hidden_or(ProgressBar::new_spinner);
+        bar.enable_steady_tick(Duration::from_millis(120));
+        self.show(bar, "{spinner} {msg} {elapsed}", format!("Cloning {url}"));
+    }
+
+    fn clone_step(&self, step: &CloneProgress) {
+        if let Some((bar, message)) = &*self.shown.borrow() {
+            bar.set_message(format!("{message}: {} {}", step.task, step.amount));
+        }
+    }
+
+    fn reading(&self, done: usize, total: usize) {
+        let reading = matches!(&*self.shown.borrow(), Some((_, m)) if m == READING);
+        if !reading {
+            let bar = self.hidden_or(|| ProgressBar::new(0));
+            self.show(
+                bar,
+                "{msg} [{bar:30}] {pos}/{len} {elapsed}",
+                READING.to_owned(),
+            );
+        }
+        if let Some((bar, _)) = &*self.shown.borrow() {
+            bar.set_length(total as u64);
+            bar.set_position(done as u64);
+        }
+    }
+
+    fn finish(&self) {
+        if let Some((bar, _)) = self.shown.borrow_mut().take() {
+            bar.finish_and_clear();
+        }
+    }
+}
+
+const READING: &str = "Reading commits";
 
 fn seconds(since: Instant) -> String {
     format!("{:.1} s", since.elapsed().as_secs_f64())
 }
 
 /// Clones when the source is a URL, then reads the history.
-fn read_source(args: &SourceArgs, mode: Mode, ui: &Ui) -> Result<RawHistory> {
+fn read_source(args: &SourceArgs, mode: Mode, ui: &dyn Progress) -> Result<RawHistory> {
     let repo = open_source(args, mode == Mode::Legacy, ui)?;
     read_history(&repo.path, args.reference.as_deref(), mode.refs(), ui)
 }
@@ -372,7 +427,7 @@ struct Repo {
 }
 
 /// The local repository, or a clone of the URL; `tags` fetches tags too.
-fn open_source(args: &SourceArgs, tags: bool, ui: &Ui) -> Result<Repo> {
+fn open_source(args: &SourceArgs, tags: bool, ui: &dyn Progress) -> Result<Repo> {
     let local = Path::new(&args.source);
     if local.exists() {
         if args.depth.is_some() {
@@ -407,9 +462,11 @@ fn open_source(args: &SourceArgs, tags: bool, ui: &Ui) -> Result<Repo> {
         tags,
     };
     let started = Instant::now();
-    let spinner = ui.spinner(format!("Cloning {}", args.source));
-    let cloned = busfactor_rs_git::clone(&args.source, &path, &options);
-    spinner.finish_and_clear();
+    ui.cloning(&args.source);
+    let cloned = busfactor_rs_git::clone_with_progress(&args.source, &path, &options, &mut |s| {
+        ui.clone_step(s)
+    });
+    ui.finish();
     cloned?;
     info!("Cloned {} in {}", args.source, seconds(started));
     Ok(Repo { path, _temp: temp })
@@ -428,14 +485,18 @@ fn repo_name(url: &str) -> &str {
     }
 }
 
-fn read_history(repo: &Path, reference: Option<&str>, refs: Refs, ui: &Ui) -> Result<RawHistory> {
+fn read_history(
+    repo: &Path,
+    reference: Option<&str>,
+    refs: Refs,
+    ui: &dyn Progress,
+) -> Result<RawHistory> {
     let started = Instant::now();
-    let bar = ui.bar("Reading commits");
+    ui.reading(0, 0);
     let raw = busfactor_rs_git::extract_with_progress(repo, reference, refs, &mut |done, total| {
-        bar.set_length(total as u64);
-        bar.set_position(done as u64);
+        ui.reading(done, total)
     });
-    bar.finish_and_clear();
+    ui.finish();
     let raw = raw?;
     info!(
         "Read {} commits on {} refs in {}, analyzing {}",
@@ -567,17 +628,24 @@ fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
 }
 
 fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
-    let (project, history) = match (&args.history, &args.source) {
+    let initial = match (args.history, args.source) {
         (Some(path), _) => {
-            let history = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
             // Read once here, so that a broken file fails now, not in the page.
-            (read_history_file(path)?.project, history)
+            read_history_file(&path)?;
+            Some(serve::Loaded {
+                bytes,
+                source: None,
+            })
         }
         (None, Some(source)) => {
-            let raw = read_all_refs(source, ui)?;
-            (raw.project.clone(), gzip_history(&raw)?)
+            let raw = read_all_refs(&source, ui)?;
+            Some(serve::Loaded {
+                bytes: gzip_history(&raw)?,
+                source: Some(source),
+            })
         }
-        (None, None) => bail!("give a repository URL or path, or --history FILE"),
+        (None, None) => None,
     };
     if !serve::HAS_WASM {
         warn!(
@@ -590,13 +658,19 @@ fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
         "modes": compat::Mode::ALL.map(compat::Mode::name),
         "metrics": Strategy::ALL.map(Strategy::name),
         "wasm": serve::HAS_WASM,
+        "history": initial.as_ref().map(|_| serve::history_path(0)),
+        "source": initial.as_ref().and_then(|l| l.source.as_ref()).map(|s| serde_json::json!({
+            "source": s.source,
+            "ref": s.reference,
+            "depth": s.depth,
+        })),
     });
-    let page = report::render_live(&project, &data)?;
-    serve::run(serve::Site { page, history }, args.port, !args.no_open)
+    let page = report::render_live(&data)?;
+    serve::run(page, initial, args.port, !args.no_open)
 }
 
 /// Every branch and tag, so that one history serves both modes.
-fn read_all_refs(source: &SourceArgs, ui: &Ui) -> Result<RawHistory> {
+fn read_all_refs(source: &SourceArgs, ui: &dyn Progress) -> Result<RawHistory> {
     let repo = open_source(source, true, ui)?;
     read_history(&repo.path, source.reference.as_deref(), Refs::All, ui)
 }

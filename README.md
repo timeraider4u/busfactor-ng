@@ -12,7 +12,8 @@ Unlike the old tool it needs no Python 2.7 GUI, no Gitana and no MySQL: it
 reads the git history directly with gitoxide, from a local path or a clone of a
 URL, and writes the old tool's JSON files plus one self-contained
 `report.html`. `serve` opens the same report in the browser, where the
-bus factor is recomputed live as the mode, the metric, X or Y change. By default its numbers match the old tool's exactly;
+bus factor is recomputed live as the mode, the metric, X or Y change, and
+where other repositories can be entered for the server to clone and read. By default its numbers match the old tool's exactly;
 `--mode fixed` corrects the old tool's quirks and analyzes one ref instead
 (see [fixed mode](./docs/fixed-mode.md)).
 
@@ -43,7 +44,9 @@ instead. The last two steps use headless Firefox: the browser module must give
 every output file byte for byte as natively, for this repository's history;
 and the page of `serve`, stepping through all modes and metrics with its own
 controls, must show the native bus factor and file count, for pytest at
-depth 500 (this repository without the pytest mirror). Both are skipped, and
+depth 500 (this repository without the pytest mirror): once from a history
+file, and once entered in the page's form, where the second request must
+come from the server's cache. Both are skipped, and
 listed, without `wasm-bindgen-cli` or Firefox. For other repositories:
 ```bash
 busfactor-rs export --history django.json.gz path/to/django.git
@@ -71,13 +74,19 @@ xdg-open out/report.html
 # Or explore it live in the browser: change mode, metric, X and Y
 busfactor-rs serve path/to/repo
 busfactor-rs serve --history django.json.gz
+# Or start empty and enter repositories in the page
+busfactor-rs serve
 ```
 
 `serve` listens on `127.0.0.1` only, under a plain URL without a token. It
 answers only requests whose `Host` is `127.0.0.1` or `localhost` at its
 port (against DNS rebinding), and refuses requests that could change
 something unless they come from its own page's origin. Other users of the
-same machine can still open the page.
+same machine can still open the page, and since they can send any origin,
+they can also make the server clone a URL with your git credentials and SSH
+keys, or read any repository your account can read. The server keeps every
+history it read in memory until it stops: a URL is read again only on
+"Read again", a local repository when its branches, tags or `HEAD` moved.
 
 ### Commands
 | Command | Reads | Writes |
@@ -88,7 +97,7 @@ same machine can still open the page.
 | `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
 | `export <URL_OR_PATH> --history FILE` | a git repository | its history file: every branch and tag, so it serves both modes; gzip-compressed JSON |
 | `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
-| `serve <URL_OR_PATH>` or `serve --history FILE` | a git repository (every branch and tag) or a history file | nothing: serves a page on `http://127.0.0.1:8730/` that recomputes the bus factor in the browser; Ctrl+C stops it |
+| `serve [<URL_OR_PATH>]` or `serve --history FILE` | a git repository (every branch and tag), a history file, or nothing | nothing: serves a page on `http://127.0.0.1:8730/` that recomputes the bus factor in the browser and reads further repositories entered there; Ctrl+C stops it |
 | `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
 
 The JSON files keep the old tool's names and format: `files.json`,
