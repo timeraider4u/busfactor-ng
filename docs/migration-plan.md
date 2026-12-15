@@ -270,22 +270,25 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Opening a history file from disk uploads it to the server, which keeps it in the in-memory history cache
     - [x] Removed: `busfactor-rs-wasm` and its browser check, the CLI's `build.rs`, `scripts/build-wasm.sh`, the wasm package steps of `scripts/check.sh` and `'wasm-unsafe-eval'` in the CSP. The wasm32 build check of `busfactor-rs-core` stays, so the core stays free of native dependencies
     - [x] `scripts/serve-check.sh` (every mode and metric on the page against `compute`) is the browser check; D1, D11, the crate table, the architecture diagram and the README describe the server-side recompute
-- [ ] **M10 Container image** (optional)
+- [x] **M10 Container image** (optional)
 
     Done when the image, built locally from the repository, writes the same output as the native binary, and its serve page shows the native numbers in headless Firefox. Nothing is pushed to a registry.
 
-    - [ ] Containerfile: build stage with the pinned toolchain; runtime stage distroless cc, non-root, no shell, git or credentials. Repositories and output come in only as mounted folders
-    - [ ] serve --listen (default 127.0.0.1, warns when not loopback); serve also stops on SIGTERM. The image sets BUSFACTOR_PORT=8080 and listens on 0.0.0.0:8080 inside its own network; the README publishes it as -p 127.0.0.1:8080:8080 and says any host port works. The native default stays 8730
-    - [ ] Host and Origin checks no longer depend on the port: Host must name 127.0.0.1 or localhost, and a request that changes anything must have an Origin equal to http:// plus its own Host. Tests: a mapped host port is accepted, a page on another localhost port is refused
-    - [ ] The image prints http://127.0.0.1:8080/ and says to use the published host port instead when it is another one; the container cannot see its host port
-    - [ ] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container, published on a host port other than 8080; README shows how to run it with podman and docker
+    - [x] Containerfile: build stage with the pinned toolchain; runtime stage distroless cc, non-root, no shell, git or credentials. Repositories and output come in only as mounted folders
+    - [x] serve --listen (default 127.0.0.1, warns when not loopback); serve also stops on SIGTERM. The image sets BUSFACTOR_PORT=8080 and listens on 0.0.0.0:8080 inside its own network; the README publishes it as -p 127.0.0.1:8080:8080 and says any host port works. The native default stays 8730
+    - [x] Host and Origin checks no longer depend on the port: Host must name 127.0.0.1 or localhost, and a request that changes anything must have an Origin equal to http:// plus its own Host. Tests: a mapped host port is accepted, a page on another localhost port is refused
+    - [x] The image prints http://127.0.0.1:8080/ and says to use the published host port instead when it is another one; the container cannot see its host port
+    - [x] scripts/container-check.sh builds the image, compares the container's analyze output with the native one, and runs serve-check.sh against serve in the container, published on a host port other than 8080; README shows how to run it with podman and docker
+- [ ] **M11 Compose file**
+
+    Details to follow.
 
 ### v3 (optional)
 
 - [ ] Line-level detail (D6)
 - [ ] Filters (D9)
 - [ ] A new versioned output format (D8)
-- [ ] **M11 Re-discuss WebAssembly and GitHub Pages hosting** (optional)
+- [ ] **M12 Re-discuss WebAssembly and GitHub Pages hosting** (optional)
 
     Done when D1 and D11 are discussed again and settled either way: kept as they are, or new milestones planned for a static page on GitHub Pages that recomputes in the browser.
 

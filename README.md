@@ -15,7 +15,8 @@ URL, and writes the old tool's JSON files plus one self-contained
 server recomputes the bus factor live as the mode, the metric, X or Y change,
 and where other repositories can be entered for the server to clone and read. By default its numbers match the old tool's exactly;
 `--mode fixed` corrects the old tool's quirks and analyzes one ref instead
-(see [fixed mode](./docs/fixed-mode.md)).
+(see [fixed mode](./docs/fixed-mode.md)). A [container image](#run-it-in-a-container)
+runs `serve` with nothing but the folders you mount.
 
 The rewrite follows the [migration plan](./docs/migration-plan.md).
 
@@ -46,6 +47,13 @@ busfactor-rs export --history django.json.gz path/to/django.git
 ./scripts/serve-check.sh django.json.gz
 ```
 
+`./scripts/container-check.sh` checks the container image: it builds it,
+compares what `analyze` writes in the container with the native output for
+this repository in both modes, and runs `serve-check.sh` against `serve` in
+the container, published on a free host port. It needs podman (or docker, with
+`BUSFACTOR_CONTAINER=docker`) and Firefox, and is not part of `check.sh`: run it
+when the `Containerfile`, `serve` or the git crate changes.
+
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
 WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
 `busfactor-rs-cli` (the `busfactor-rs` binary).
@@ -69,15 +77,49 @@ busfactor-rs serve --history django.json.gz
 busfactor-rs serve
 ```
 
-`serve` listens on `127.0.0.1` only, under a plain URL without a token. It
-answers only requests whose `Host` is `127.0.0.1` or `localhost` at its
-port (against DNS rebinding), and refuses requests that could change
-something unless they come from its own page's origin. Other users of the
+`serve` listens on `127.0.0.1` by default, under a plain URL without a
+token. It answers only requests whose `Host` is `127.0.0.1` or `localhost`,
+at any port (against DNS rebinding), and refuses requests that could change
+something unless their `Origin` is `http://` and that same `Host`, so other
+sites and pages on other localhost ports cannot post to it. Other users of the
 same machine can still open the page, and since they can send any origin,
 they can also make the server clone a URL with your git credentials and SSH
-keys, or read any repository your account can read. The server keeps every
-history it read in memory until it stops: a URL is read again only on
-"Read again", a local repository when its branches, tags or `HEAD` moved.
+keys, or read any repository your account can read; the container image
+limits that to the folders you mount. `--listen` takes another address and
+warns when it is not a loopback one: then anyone who can reach the port can
+do the same. The server keeps every history it read in memory until it stops:
+a URL is read again only on "Read again", a local repository when its
+branches, tags or `HEAD` moved.
+
+### Run it in a container
+The `Containerfile` builds an image with only the binary: no shell, no git,
+no credentials. It runs `serve` as user `nonroot` on port 8080 inside the
+container (`BUSFACTOR_LISTEN=0.0.0.0`, `BUSFACTOR_PORT=8080`,
+`BUSFACTOR_NO_OPEN=true`) and stops on Ctrl+C or `podman stop`. It sees
+repositories and output only as folders you mount, and clones URLs over
+`https://` itself; a mounted repository is given as a path, since `file://`
+and `ssh://` URLs would need git and ssh.
+```bash
+podman build -t busfactor-rs .
+# Start empty and enter https URLs in the page at http://127.0.0.1:8080/
+podman run --rm -p 127.0.0.1:8080:8080 busfactor-rs
+# Any host port works: then open http://127.0.0.1:9000/
+podman run --rm -p 127.0.0.1:9000:8080 busfactor-rs
+# Mounted folders: run as yourself, so that the container can read them and
+# what it writes is yours (rootless podman also needs --userns=keep-id)
+podman run --rm --userns=keep-id --user "$(id -u):$(id -g)" \
+    -p 127.0.0.1:8080:8080 -v path/to/repo:/repo:ro busfactor-rs serve /repo
+podman run --rm --userns=keep-id --user "$(id -u):$(id -g)" \
+    -v path/to/repo:/repo:ro -v ./out:/out busfactor-rs analyze -o /out /repo
+```
+With docker, build with `docker build -f Containerfile -t busfactor-rs .` and
+run the same commands with `docker run`, without `--userns=keep-id`.
+Arguments after the image replace its `serve`, so name the command
+(`busfactor-rs --mode fixed serve`); `-e BUSFACTOR_MODE=fixed` works as well.
+
+Keep the `127.0.0.1:` in `-p`: without it, every machine that can reach yours
+can use the server. The container prints `http://127.0.0.1:8080/` because it
+cannot see which host port you published; open that one instead.
 
 ### Commands
 | Command | Reads | Writes |
@@ -88,7 +130,7 @@ history it read in memory until it stops: a URL is read again only on
 | `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
 | `export <URL_OR_PATH> --history FILE` | a git repository | its history file: every branch and tag, so it serves both modes; gzip-compressed JSON |
 | `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
-| `serve [<URL_OR_PATH>]` or `serve --history FILE` | a git repository (every branch and tag), a history file, or nothing | nothing: serves a page on `http://127.0.0.1:8730/` that shows the bus factor, recomputed by the server as the page's settings change, and reads further repositories and history files entered there; Ctrl+C stops it |
+| `serve [<URL_OR_PATH>]` or `serve --history FILE` | a git repository (every branch and tag), a history file, or nothing | nothing: serves a page on `http://127.0.0.1:8730/` that shows the bus factor, recomputed by the server as the page's settings change, and reads further repositories and history files entered there; Ctrl+C or SIGTERM stops it |
 | `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
 
 The JSON files keep the old tool's names and format: `files.json`,
@@ -109,7 +151,8 @@ The JSON files keep the old tool's names and format: `files.json`,
 | `--clone-dir DIR` | `BUSFACTOR_CLONE_DIR` | a temporary directory | Keep the clone in this new directory |
 | `--history FILE` | `BUSFACTOR_HISTORY` | – | `compute` and `serve`: the history file to read (gzip or plain JSON); `export`: the file to write |
 | `--legacy-json FILE` | `BUSFACTOR_LEGACY_JSON` | – | `compute`: Gitana's file to read; `export`: the file to write |
-| `--port PORT` | `BUSFACTOR_PORT` | `8730` | `serve`: port on `127.0.0.1`; `0` picks a free one |
+| `--listen ADDRESS` | `BUSFACTOR_LISTEN` | `127.0.0.1` | `serve`: address to listen on; warns when it is not a loopback address. The container image sets `0.0.0.0` |
+| `--port PORT` | `BUSFACTOR_PORT` | `8730` | `serve`: port to listen on; `0` picks a free one. The container image sets `8080` |
 | `--no-open` | `BUSFACTOR_NO_OPEN` | off | `serve`: do not open the page in the default browser |
 | `--examples N` | – | `3` | `evaluate`: changed results listed per step and level |
 | `--env-file FILE` | `BUSFACTOR_ENV_FILE` | `./.env` if present | Read settings from this file |

@@ -1,19 +1,22 @@
-//! `serve` (v2): a web server on 127.0.0.1 whose page shows the bus factor
-//! of a history. The server computes it, natively, whenever the page's mode,
-//! metric, X or Y change, reads other repositories when the page asks, and
-//! takes history files the page uploads.
+//! `serve` (v2): a web server, on 127.0.0.1 by default, whose page shows
+//! the bus factor of a history. The server computes it, natively, whenever
+//! the page's mode, metric, X or Y change, reads other repositories when the
+//! page asks, and takes history files the page uploads.
 //!
 //! There is no token: the URL is plain. Two checks keep other web pages out.
-//! A request whose Host is not 127.0.0.1 or localhost at this port is refused,
+//! A request whose Host does not name 127.0.0.1 or localhost is refused,
 //! which stops DNS rebinding. A request that could change something (any
-//! method but GET and HEAD) must also carry the page's own Origin, which stops
-//! other sites from posting to it.
+//! method but GET and HEAD) must also carry an Origin equal to `http://` and
+//! its own Host, which stops other sites, and pages on other localhost
+//! ports, from posting to it. Neither check looks at the server's own port,
+//! so the page works under any port that a container maps to it.
 //!
 //! Other users of the same machine can still reach the port, and they can
 //! send any Origin. They can therefore make the server clone a URL, with this
 //! user's git credentials and SSH keys, or read any repository this user can
-//! read, and fetch its history. This risk is accepted: the container image
-//! (M10) is the place to isolate it.
+//! read, and fetch its history. This risk is accepted; the container image
+//! isolates it, since there the server sees only the mounted folders and has
+//! no credentials.
 //!
 //! Histories are kept in memory while the server runs, each mode's history
 //! resolved once (see [`Analysis`]). A URL is cloned again
@@ -21,7 +24,7 @@
 //! branches, tags, `HEAD` or shallow boundary changed.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -65,7 +68,6 @@ pub struct Loaded {
 
 struct Served {
     page: String,
-    port: u16,
     state: Mutex<Histories>,
 }
 
@@ -130,7 +132,7 @@ impl Job {
 }
 
 impl Served {
-    fn new(page: String, port: u16, initial: Option<Loaded>) -> Result<Self> {
+    fn new(page: String, initial: Option<Loaded>) -> Result<Self> {
         let mut histories = Histories::default();
         if let Some(loaded) = initial {
             histories.files.push(Arc::new(loaded.analysis));
@@ -140,7 +142,6 @@ impl Served {
         }
         Ok(Served {
             page,
-            port,
             state: Mutex::new(histories),
         })
     }
@@ -157,24 +158,47 @@ impl Served {
     }
 }
 
-/// Serves on 127.0.0.1 until Ctrl+C; port 0 picks a free one. `initial` is
-/// the history the page shows first.
-pub fn run(page: String, initial: Option<Loaded>, port: u16, open_browser: bool) -> Result<()> {
+/// Serves on `listen` until Ctrl+C or SIGTERM; port 0 picks a free one.
+/// `initial` is the history the page shows first.
+pub fn run(
+    page: String,
+    initial: Option<Loaded>,
+    listen: IpAddr,
+    port: u16,
+    open_browser: bool,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the server")?;
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        let address = SocketAddr::from((listen, port));
+        let listener = tokio::net::TcpListener::bind(address)
             .await
-            .with_context(|| format!("listening on 127.0.0.1:{port}"))?;
+            .with_context(|| format!("listening on {address}"))?;
         let port = listener.local_addr()?.port();
-        let url = format!("http://127.0.0.1:{port}/");
+        // The Host check takes only these names, and localhost also reaches
+        // an IPv6 loopback address.
+        let name = match listen {
+            IpAddr::V6(ip) if !ip.is_unspecified() => "localhost",
+            _ => "127.0.0.1",
+        };
+        let url = format!("http://{name}:{port}/");
         let app = Router::new()
             .fallback(handle)
-            .with_state(Arc::new(Served::new(page, port, initial)?));
+            .with_state(Arc::new(Served::new(page, initial)?));
         // On stdout, so that scripts and tests can read the URL.
         println!("Serving at {url}");
+        if !listen.is_loopback() {
+            warn!(
+                "Listening on {listen}, not only on loopback: whoever reaches port {port} can \
+                 make this server clone URLs and read the repositories it can read."
+            );
+            info!(
+                "In a container, open the host port that port {port} is published on \
+                 instead, if it is another one: the container cannot see it."
+            );
+        }
         info!("Press Ctrl+C to stop.");
         if open_browser {
             if let Err(e) = open::that_detached(&url) {
@@ -182,12 +206,29 @@ pub fn run(page: String, initial: Option<Loaded>, port: u16, open_browser: bool)
             }
         }
         axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(stop_signal())
             .await
             .context("serving")
     })
+}
+
+/// Ctrl+C, or SIGTERM as `podman stop` and `docker stop` send it.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                return;
+            }
+            Err(e) => warn!("Cannot wait for SIGTERM ({e}); only Ctrl+C stops the server."),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn handle(State(served): State<Arc<Served>>, request: Request) -> Response {
@@ -230,14 +271,14 @@ async fn respond(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !host_allowed(headers, served.port) {
+    if !host_allowed(headers) {
         return refuse(
             StatusCode::FORBIDDEN,
             "Host not allowed: open the page via 127.0.0.1 or localhost.",
         );
     }
     if method != Method::GET && method != Method::HEAD {
-        if !origin_allowed(headers, served.port) {
+        if !origin_allowed(headers) {
             return refuse(StatusCode::FORBIDDEN, "Origin not allowed.");
         }
         if method != Method::POST {
@@ -541,27 +582,36 @@ fn refuse(status: StatusCode, message: &'static str) -> Response {
 /// The names this server answers to.
 const HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
 
-/// Host is 127.0.0.1 or localhost, at this port or without one.
-fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
-    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+fn host(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::HOST).and_then(|h| h.to_str().ok())
+}
+
+/// Host is 127.0.0.1 or localhost, at any port or without one: the port the
+/// browser uses may be a container's published host port.
+fn host_allowed(headers: &HeaderMap) -> bool {
+    let Some(host) = host(headers) else {
         return false;
     };
-    let (name, host_port) = match host.rsplit_once(':') {
+    let (name, port) = match host.rsplit_once(':') {
         Some((name, p)) => (name, Some(p)),
         None => (host, None),
     };
     HOSTS.iter().any(|h| name.eq_ignore_ascii_case(h))
-        && host_port.is_none_or(|p| p.parse() == Ok(port))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok())
 }
 
-/// Origin is this server's own.
-fn origin_allowed(headers: &HeaderMap, port: u16) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) else {
+/// Origin is `http://` and the request's own Host: the page that sent it
+/// was loaded from this server under the same name and port.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let (Some(origin), Some(host)) = (
+        headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()),
+        host(headers),
+    ) else {
         return false;
     };
-    HOSTS
-        .iter()
-        .any(|h| origin.eq_ignore_ascii_case(&format!("http://{h}:{port}")))
+    origin
+        .strip_prefix("http://")
+        .is_some_and(|o| o.eq_ignore_ascii_case(host))
 }
 
 #[cfg(test)]
@@ -606,7 +656,7 @@ mod tests {
             analysis: Analysis::new(raw),
             source: None,
         };
-        Arc::new(Served::new("page".into(), 4000, Some(initial)).expect("no source to key"))
+        Arc::new(Served::new("page".into(), Some(initial)).expect("no source to key"))
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -672,7 +722,14 @@ mod tests {
 
     #[test]
     fn hosts_other_than_loopback_names_are_refused() {
-        for host in ["127.0.0.1:4000", "localhost:4000", "LOCALHOST", "127.0.0.1"] {
+        for host in [
+            "127.0.0.1:4000",
+            "localhost:4000",
+            "LOCALHOST",
+            "127.0.0.1",
+            // A container's port 8080 published on another host port.
+            "127.0.0.1:18080",
+        ] {
             assert_eq!(
                 status(Method::GET, "/", &[(header::HOST, host)]),
                 StatusCode::OK,
@@ -681,8 +738,9 @@ mod tests {
         }
         for host in [
             "evil.example:4000",
-            "127.0.0.1:4001",
             "localhost.evil.example:4000",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:x",
             "[::1]:4000",
             "0.0.0.0:4000",
         ] {
@@ -706,7 +764,12 @@ mod tests {
         }
         for origin in [
             "http://evil.example",
+            // A page on another localhost port.
             "http://127.0.0.1:4001",
+            "http://localhost:4001",
+            // The same server under its other name: not the Host sent.
+            "http://localhost:4000",
+            "http://127.0.0.1",
             "null",
             "https://127.0.0.1:4000",
         ] {
@@ -716,10 +779,21 @@ mod tests {
                 "{origin}"
             );
         }
-        for origin in ["http://127.0.0.1:4000", "http://localhost:4000"] {
+        for (host, origin) in [
+            ("127.0.0.1:4000", "http://127.0.0.1:4000"),
+            ("localhost:4000", "http://localhost:4000"),
+            ("LocalHost:4000", "http://localhost:4000"),
+            // A mapped host port: the page's origin carries it, as Host does.
+            ("127.0.0.1:18080", "http://127.0.0.1:18080"),
+        ] {
             assert_eq!(
-                status(Method::POST, "/", &[HOST, (header::ORIGIN, origin)]),
-                StatusCode::METHOD_NOT_ALLOWED
+                status(
+                    Method::POST,
+                    "/",
+                    &[(header::HOST, host), (header::ORIGIN, origin)]
+                ),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{host} {origin}"
             );
         }
     }

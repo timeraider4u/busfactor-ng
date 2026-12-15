@@ -1,0 +1,7 @@
+# Build context of the Containerfile (podman reads this file too): only what
+# cargo build needs. rust-toolchain.toml stays out: the Containerfile pins the
+# toolchain itself.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/

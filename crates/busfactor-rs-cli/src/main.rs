@@ -102,7 +102,17 @@ struct ServeArgs {
     /// The page's initial metric, X and Y; --mode sets its initial mode.
     #[command(flatten)]
     metric: MetricArgs,
-    /// Port on 127.0.0.1; 0 picks a free one.
+    /// Address to listen on. Any other than a loopback address lets other
+    /// machines reach the server; the container image listens on 0.0.0.0
+    /// inside its own network.
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        default_value = "127.0.0.1",
+        env = "BUSFACTOR_LISTEN"
+    )]
+    listen: std::net::IpAddr,
+    /// Port to listen on; 0 picks a free one.
     #[arg(
         long,
         value_name = "PORT",
@@ -699,7 +709,7 @@ fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
         })),
     });
     let page = report::render_live(&data)?;
-    serve::run(page, initial, args.port, !args.no_open)
+    serve::run(page, initial, args.listen, args.port, !args.no_open)
 }
 
 /// Every branch and tag, so that one history serves both modes.

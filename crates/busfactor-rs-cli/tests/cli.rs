@@ -381,4 +381,16 @@ fn serve_answers_only_to_its_own_host_and_origin() {
         let (head, _) = post(path, "http://evil.example", request);
         assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     }
+    // podman stop and docker stop send SIGTERM: the server stops cleanly.
+    #[cfg(unix)]
+    {
+        let pid = server.0.id().to_string();
+        let kill = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+        let exit = server.0.wait().unwrap();
+        assert!(exit.success(), "SIGTERM: {exit}");
+    }
 }

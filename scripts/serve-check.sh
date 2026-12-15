@@ -13,6 +13,10 @@
 # numbers, and answer the second time from its cache.
 #
 # BUSFACTOR_FIREFOX names the browser binary [default: firefox].
+# BUSFACTOR_SERVE names a command that runs the server instead of the native
+# binary (scripts/container-check.sh runs it in a container): it gets the
+# arguments of `serve`, must print "Serving at <URL>" on stdout with the URL
+# the browser can reach, and stop on SIGTERM.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -66,7 +70,11 @@ check_page() {
   local hash=$1 out=$work/serve-$RANDOM
   shift
   mkdir "$out"
-  "$bin" --quiet serve --no-open --port 0 "$@" > "$out/serve.out" &
+  if [[ -n "${BUSFACTOR_SERVE:-}" ]]; then
+    "$BUSFACTOR_SERVE" "$@" > "$out/serve.out" &
+  else
+    "$bin" --quiet serve --no-open --port 0 "$@" > "$out/serve.out" &
+  fi
   local server=$!
   pids+=("$server")
   local url=""
