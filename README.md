@@ -21,6 +21,11 @@ cargo build --release          # binary: target/release/busfactor-rs
 ```
 
 There is no hosted CI: run `./scripts/check.sh` before every commit.
+The parity tests also compare against the git-ignored baselines in
+`old-busfactor-podman/` (`output/` and `repos/`, the latter made by
+`scripts/baseline-repos.sh`). Missing ones are skipped and listed at the end of
+`check.sh`; `BUSFACTOR_REQUIRE_BASELINES=1 ./scripts/check.sh` fails on them
+instead.
 
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
 WebAssembly-safe), `busfactor-rs-git` (git history extraction) and

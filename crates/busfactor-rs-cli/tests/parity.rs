@@ -12,7 +12,10 @@
 //! `fixtures/busfactor` is committed and always checked. The baseline runs
 //! live in the git-ignored `old-busfactor-podman/output/`, mirrors of their
 //! repositories in `old-busfactor-podman/repos/` (made by
-//! `scripts/baseline-repos.sh`); each is checked when present.
+//! `scripts/baseline-repos.sh`); each is checked when present. A missing one
+//! is skipped and listed in `parity-skipped-<test>.txt` under
+//! `CARGO_TARGET_TMPDIR`, which `scripts/check.sh` reports; with
+//! `BUSFACTOR_REQUIRE_BASELINES=1` it fails the test instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -101,6 +104,43 @@ const BASELINES: [Baseline; 7] = [
         "origin/9.2.x",
     ),
 ];
+
+/// Missing baselines of one test: each is reported, or fails the test when
+/// `BUSFACTOR_REQUIRE_BASELINES=1`.
+struct Skips {
+    test: &'static str,
+    lines: Vec<String>,
+}
+
+impl Skips {
+    fn new(test: &'static str) -> Self {
+        Self {
+            test,
+            lines: Vec::new(),
+        }
+    }
+
+    fn missing(&mut self, what: String) {
+        if std::env::var("BUSFACTOR_REQUIRE_BASELINES").is_ok_and(|v| v == "1") {
+            panic!("{}: {what} (BUSFACTOR_REQUIRE_BASELINES=1)", self.test);
+        }
+        eprintln!("skipped {what}");
+        self.lines.push(format!("{}: {what}\n", self.test));
+    }
+}
+
+/// Writes the report, empty when nothing was skipped, for `scripts/check.sh`.
+impl Drop for Skips {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("parity-skipped-{}.txt", self.test));
+        std::fs::write(&path, self.lines.concat())
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+}
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -283,13 +323,14 @@ fn committed_busfactor_fixture() {
 #[test]
 fn local_baseline_runs() {
     let root = workspace().join("old-busfactor-podman/output");
+    let mut skips = Skips::new("local_baseline_runs");
     for b in BASELINES {
         let dir = root.join(b.run);
         let input = dir.join("repo_data.json");
         if input.is_file() {
             check(b.run, b.metric, &input, &dir);
         } else {
-            eprintln!("skipped {}: no baseline at {}", b.run, dir.display());
+            skips.missing(format!("{0}: no old-busfactor-podman/output/{0}", b.run));
         }
     }
 }
@@ -313,15 +354,16 @@ fn local_baseline_runs_from_git() {
     let root = workspace().join("old-busfactor-podman");
     // One export per repository, shared by its runs.
     let mut exported: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    let mut skips = Skips::new("local_baseline_runs_from_git");
     for b in BASELINES {
         let expected = root.join("output").join(b.run);
         let mirror = root.join("repos").join(format!("{}.git", b.repo));
-        if !expected.join("repo_data.json").is_file() || !mirror.is_dir() {
-            eprintln!("skipped {} from git: baseline or mirror missing", b.run);
-            continue;
-        }
         if let Some((_, why)) = KNOWN_DIFFERENCES.iter().find(|(run, _)| *run == b.run) {
             eprintln!("skipped {} from git: {why}", b.run);
+            continue;
+        }
+        if !expected.join("repo_data.json").is_file() || !mirror.is_dir() {
+            skips.missing(format!("{} from git: baseline or mirror missing", b.run));
             continue;
         }
         let json = exported.entry(b.repo).or_insert_with(|| {
