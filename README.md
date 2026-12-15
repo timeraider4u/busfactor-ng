@@ -19,6 +19,16 @@ and where other repositories can be entered for the server to clone and read. By
 runs `serve` with nothing but the folders you mount. [Performance](./docs/performance.md)
 compares busfactor-rs with the old podman pipeline.
 
+![busfactor-rs serve in the browser](./docs/busfactor-rs.png)
+
+`busfactor-rs serve` in Firefox, analyzing
+https://github.com/SOM-Research/busfactor: at the top are the repository, ref
+and the mode, metric, X and Y controls. The headline bus factor sits on the
+right, next to "Hit by a bus". Below are each developer's share of the
+knowledge and one colored square per branch, directory, file and extension
+(red: bus factor 1, orange: 2, green: 3 or more). Click a user or a square to
+see its details.
+
 The rewrite follows the [migration plan](./docs/migration-plan.md).
 
 ## Build busfactor-rs
