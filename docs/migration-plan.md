@@ -2,7 +2,7 @@
 
 Dec 13, 2026 · @Harald Weiner
 
-Rewrite busfactor as a Rust workspace: one pure metric core, a git history reader on gitoxide instead of Gitana + MySQL, and a CLI for Linux Mint 22. v1 writes self-contained HTML reports with exactly the old tool's numbers; v2 adds a local web server whose browser UI recomputes the metrics in WebAssembly. Nothing gets implemented until every decision below is marked Settled.
+Rewrite busfactor as a Rust workspace: one pure metric core, a git history reader on gitoxide instead of Gitana + MySQL, and a CLI for Linux Mint 22. v1 writes self-contained HTML reports with exactly the old tool's numbers; v2 adds a local web server that recomputes the metrics whenever its browser UI changes a setting. Nothing gets implemented until every decision below is marked Settled.
 
 Repository: [github.com/timeraider4u/busfactor-ng](https://github.com/timeraider4u/busfactor-ng)
 
@@ -75,7 +75,7 @@ Findings that affect the rewrite:
 
 ## Target architecture
 
-One metric core serves every front end; only `busfactor-rs-git` and `busfactor-rs-cli` are native-only. v1 needs only the left column; v2 adds the WebAssembly path on the right.
+One metric core serves every front end; only `busfactor-rs-git` and `busfactor-rs-cli` are native-only. v1 needs only the left column; v2 adds the browser UI, which asks the CLI's server to recompute.
 
 ```text
 ┌────────────────────────────┐      ┌────────────────────────────┐
@@ -96,26 +96,25 @@ One metric core serves every front end; only `busfactor-rs-git` and `busfactor-r
 ║ busfactor-rs-core                                              ║
 ║ 4 strategies, X and Y thresholds,                              ║
 ║ file, dir, ext, ref and user levels                            ║
-║ pure Rust without I/O: native in v1, also WebAssembly in v2    ║
-╚══════════════╤═══════════════════════════════════╤═════════════╝
-               │                                   │
-               ▼                                   ▼
-┌────────────────────────────┐      ┌────────────────────────────┐
-│ busfactor-rs-cli           │      │ busfactor-rs-wasm (v2)     │
-│ analyze, compute, report   │      │ wasm-bindgen bindings      │
-│ v2: serve on localhost     │      │ ES module, no bundler      │
-└──────────────┬────────┬────┘      └──────────────┬─────────────┘
-               │        ┆                          │
-               │        ┆ page and history (v2)    │
-               ▼        ┆                          ▼
-┌─────────────────────┐ ┆           ┌────────────────────────────┐
-│ Results (v1)        │ └┄┄┄┄┄┄┄┄┄┄▶│ Browser UI (v2)            │
-│ old JSON files and  │             │ vanilla JS + plain SVG     │
-│ one HTML report     │             │ live X, Y, metric tuning   │
-└─────────────────────┘             └────────────────────────────┘
+║ pure Rust without I/O, run natively; also builds for wasm32    ║
+╚══════════════╤═════════════════════════════════════════════════╝
+               │
+               ▼
+┌─────────────────────────────────┐            ┌────────────────────────────┐
+│ busfactor-rs-cli                │  settings, │ Browser UI (v2)            │
+│ analyze, compute, report        │◀┄┄┄┄┄┄┄┄┄┄▶│ vanilla JS + plain SVG     │
+│ v2: serve recomputes on request │ page, files│ live X, Y, metric tuning   │
+└──────────────┬──────────────────┘            └────────────────────────────┘
+               │
+               ▼
+┌────────────────────────────┐
+│ Results (v1)               │
+│ old JSON files and one     │
+│ self-contained HTML report │
+└────────────────────────────┘
 ```
 
-The browser UI never touches git: the CLI's local server hands it a history file, and the core recomputes in the page. The legacy-JSON path lets the core be checked against the baselines before any git code exists.
+The browser UI never touches git or the core: it sends settings, and history files opened from disk, to the CLI's local server, which recomputes with the native core and answers with the old tool's output files. The legacy-JSON path lets the core be checked against the baselines before any git code exists.
 
 Inside the core (D17–D19), the metric computes from a neutral `History`, never from Gitana's format. Each change is stored once with the refs that contain its commit; legacy mode expands it into one copy per ref, as Gitana did. One extracted history therefore serves both modes, and v2 can switch modes live.
 
@@ -149,7 +148,7 @@ The rewrite keeps the metric, its parameters and its output files, and drops the
 
 ## Rust crates
 
-Every runtime dependency of the old tool has a maintained crate; only the metric core is written from scratch. Crates marked native only stay out of the WebAssembly build.
+Every runtime dependency of the old tool has a maintained crate; only the metric core is written from scratch. Crates marked native only stay out of the core, which is also built for wasm32 to keep it free of native dependencies.
 
 | Need | Old | Rust crate | Target |
 | --- | --- | --- | --- |
@@ -166,7 +165,6 @@ Every runtime dependency of the old tool has a maintained crate; only the metric
 | HTML report (v1) | copied `index.html` + assets | `minijinja` template; data, JS and CSS embedded with `include_str!` | native only |
 | Local web server (v2) | SimpleHTTPServer, Selenium, chromedriver | `axum`, `tower-http`, `open` | native only |
 | Browser UI (v2) | jQuery, Bootstrap 3, D3 v3 | vanilla JS + plain SVG, reusing the report's views | browser |
-| WebAssembly bindings (v2) | none | `wasm-bindgen`, built with `--target web` (no bundler) | wasm |
 | Tests | none | `insta` (JSON snapshots), `proptest` (metric invariants), `assert_cmd` (CLI) | dev |
 
 Line histories (`imara-diff`) and path filters (`globset`) come back only if v3 takes up D6 or D9.
@@ -263,15 +261,15 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] Enter a path or URL, with an optional ref and depth; serve without a repository starts with this form
     - [x] The server clones and extracts with progress shown: gix's current clone step (such as "decompressing 92.2MB"), then the commits read. Accepted risk: any user of the machine can make the server clone or read repositories as the user running it, until the container image (M10) isolates it
     - [x] Caches histories in memory while the server runs: a URL until "Read again", a local repository until its branches, tags or HEAD move. In scripts/check.sh the page enters pytest at depth 500 twice, and the second time must come from the cache
-- [ ] **M9 Drop WebAssembly**
+- [x] **M9 Drop WebAssembly**
 
     Done when the page of `serve` shows the same numbers as `compute`, computed by the server, and the build needs neither the wasm32 target for the UI nor wasm-bindgen-cli.
 
-    - [ ] `Analysis` (a history file, each mode's history resolved once) moves from `busfactor-rs-wasm` into `busfactor-rs-core` as a plain type, shared by `compute --history` and `serve`
-    - [ ] `serve` recomputes on the server: a compute request with history, mode, metric, X and Y returns the old tool's output files, computed off the async thread. The page still recomputes once per frame and ignores answers older than its latest request
-    - [ ] Opening a history file from disk uploads it to the server, which keeps it in the in-memory history cache
-    - [ ] Removed: `busfactor-rs-wasm` and its browser check, the CLI's `build.rs`, `scripts/build-wasm.sh`, the wasm package steps of `scripts/check.sh` and `'wasm-unsafe-eval'` in the CSP. The wasm32 build check of `busfactor-rs-core` stays, so the core stays free of native dependencies
-    - [ ] `scripts/serve-check.sh` (every mode and metric on the page against `compute`) is the browser check; D1, D11, the crate table, the architecture diagram and the README describe the server-side recompute
+    - [x] `Analysis` (a history file, each mode's history resolved once) moves from `busfactor-rs-wasm` into `busfactor-rs-core` as a plain type, shared by `compute --history` and `serve`
+    - [x] `serve` recomputes on the server: a compute request with history, mode, metric, X and Y returns the old tool's output files, computed off the async thread. The page still recomputes once per frame and ignores answers older than its latest request
+    - [x] Opening a history file from disk uploads it to the server, which keeps it in the in-memory history cache
+    - [x] Removed: `busfactor-rs-wasm` and its browser check, the CLI's `build.rs`, `scripts/build-wasm.sh`, the wasm package steps of `scripts/check.sh` and `'wasm-unsafe-eval'` in the CSP. The wasm32 build check of `busfactor-rs-core` stays, so the core stays free of native dependencies
+    - [x] `scripts/serve-check.sh` (every mode and metric on the page against `compute`) is the browser check; D1, D11, the crate table, the architecture diagram and the README describe the server-side recompute
 - [ ] **M10 Container image** (optional)
 
     Done when the image, built locally from the repository, writes the same output as the native binary, and its serve page shows the native numbers in headless Firefox. Nothing is pushed to a registry.

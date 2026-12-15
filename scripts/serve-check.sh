@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Checks the page of `busfactor-rs serve` in headless Firefox: the page loads
-# the history from the server, steps through every mode and metric with its
-# own controls (`#check`), and logs the bus factor and the number of files it
-# shows. Both must equal what `compute` writes natively.
+# Checks the page of `busfactor-rs serve` in headless Firefox: the page steps
+# through every mode and metric with its own controls (`#check`), has the
+# server recompute each, and logs the bus factor and the number of files it
+# shows. Both must equal what `compute` writes.
 #
 #   scripts/serve-check.sh HISTORY_FILE [ANALYSIS]
 #
@@ -12,7 +12,6 @@
 # then enters it in its form twice: the server must read it, show the same
 # numbers, and answer the second time from its cache.
 #
-# Needs the WebAssembly package (scripts/build-wasm.sh) before the build.
 # BUSFACTOR_FIREFOX names the browser binary [default: firefox].
 set -euo pipefail
 

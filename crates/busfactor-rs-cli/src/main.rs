@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use busfactor_rs_core::analysis::{self, Analysis};
 use busfactor_rs_core::history::{self, History, RawHistory};
-use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
+use busfactor_rs_core::legacy::ExportStop;
+use busfactor_rs_core::metric::{Params, Strategy, Thresholds};
 use busfactor_rs_core::{compat, legacy};
 use busfactor_rs_git::{CloneOptions, CloneProgress, Refs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -58,12 +60,13 @@ enum Command {
     /// such as the old tool's own output.
     Report(ReportArgs),
     /// Write a repository's history as a history file, which compute and
-    /// the browser read, or as Gitana's repo_data.json, for checking against
+    /// serve read, or as Gitana's repo_data.json, for checking against
     /// the old tool.
     Export(ExportArgs),
-    /// Open a page on 127.0.0.1 that recomputes the bus factor in the browser
-    /// whenever the mode, the metric, X or Y change. The page can ask for
-    /// other repositories; without one here, it starts with that question.
+    /// Open a page on 127.0.0.1 that shows the bus factor and has the server
+    /// recompute it whenever the mode, the metric, X or Y change. The page
+    /// can ask for other repositories; without one here, it starts with that
+    /// question.
     Serve(ServeArgs),
     /// Go from legacy to fixed mode one correction at a time and print, as
     /// Markdown, how many results each correction changes. Ignores --mode.
@@ -249,15 +252,15 @@ impl From<MetricArg> for Strategy {
 }
 
 impl MetricArgs {
-    fn params(&self, mode: Mode) -> Params {
-        Params {
-            strategy: self.metric.into(),
-            thresholds: Thresholds {
-                primary: self.primary,
-                secondary: self.secondary,
-            },
-            compat: compat::Mode::from(mode).compat(),
+    fn thresholds(&self) -> Thresholds {
+        Thresholds {
+            primary: self.primary,
+            secondary: self.secondary,
         }
+    }
+
+    fn params(&self, mode: Mode) -> Params {
+        compat::Mode::from(mode).params(self.metric.into(), self.thresholds())
     }
 }
 
@@ -508,11 +511,28 @@ fn read_history(
     Ok(raw)
 }
 
-fn write_results(history: &History, params: &Params, output: &Path) -> Result<()> {
-    let results = metric::compute(history, params);
+/// Writes the output files of `analysis` in `mode`, and the report.
+fn write_analysis(
+    analysis: &Analysis,
+    mode: Mode,
+    metric: &MetricArgs,
+    output: &Path,
+) -> Result<()> {
+    let core_mode = compat::Mode::from(mode);
+    let (history, stop) = analysis.history(core_mode);
+    warn_stop(history, stop);
+    let files = analysis.compute(core_mode, metric.metric.into(), metric.thresholds());
+    write_results(history, &files, &metric.params(mode), output)
+}
+
+fn write_results(
+    history: &History,
+    files: &[(&'static str, String)],
+    params: &Params,
+    output: &Path,
+) -> Result<()> {
     fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
-    let files = legacy::output_files(history, &results);
-    for (name, content) in &files {
+    for (name, content) in files {
         let path = output.join(name);
         fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     }
@@ -559,45 +579,74 @@ fn write_report(args: ReportArgs) -> Result<()> {
 }
 
 fn analyze(args: AnalyzeArgs, mode: Mode, ui: &Ui) -> Result<()> {
-    let raw = read_source(&args.source, mode, ui)?;
-    let history = resolve(mode, &raw);
-    write_results(&history, &args.metric.params(mode), &args.output.output)
+    let analysis = Analysis::new(read_source(&args.source, mode, ui)?);
+    write_analysis(&analysis, mode, &args.metric, &args.output.output)
 }
 
 /// From a history file, as `--mode` says. From Gitana's repo_data.json,
 /// Gitana's file set and identities are taken as they are and `--mode
 /// fixed` changes only how the metric counts.
 fn compute(args: ComputeArgs, mode: Mode) -> Result<()> {
-    let history = match (&args.input.history, &args.input.legacy_json) {
-        (Some(path), _) => resolve(mode, &read_history_file(path)?),
+    let output = &args.output.output;
+    match (&args.input.history, &args.input.legacy_json) {
+        (Some(path), _) => {
+            let analysis = Analysis::new(read_history_file(path)?);
+            write_analysis(&analysis, mode, &args.metric, output)
+        }
         (None, Some(path)) => {
             let text =
                 fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            legacy::read_repo_data(&text).with_context(|| format!("parsing {}", path.display()))?
+            let history = legacy::read_repo_data(&text)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            let params = args.metric.params(mode);
+            write_results(
+                &history,
+                &analysis::outputs(&history, &params),
+                &params,
+                output,
+            )
         }
         (None, None) => unreachable!("clap requires one"),
-    };
-    write_results(&history, &args.metric.params(mode), &args.output.output)
+    }
 }
 
 /// Reads a history file, gzip-compressed or not.
 fn read_history_file(path: &Path) -> Result<RawHistory> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_history_file(&bytes).with_context(|| format!("reading {}", path.display()))
+}
+
+/// The largest history file, uncompressed, that is read: a bound for
+/// compressed data that expands without end.
+const HISTORY_TEXT_LIMIT: u64 = 4 << 30;
+
+/// A history file's contents, gzip-compressed or not.
+fn parse_history_file(bytes: &[u8]) -> Result<RawHistory> {
     let text = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut text = String::new();
-        flate2::read::GzDecoder::new(&bytes[..])
+        flate2::read::GzDecoder::new(bytes)
+            .take(HISTORY_TEXT_LIMIT)
             .read_to_string(&mut text)
-            .with_context(|| format!("decompressing {}", path.display()))?;
+            .context("decompressing")?;
+        if text.len() as u64 == HISTORY_TEXT_LIMIT {
+            bail!("larger than {} GiB uncompressed", HISTORY_TEXT_LIMIT >> 30);
+        }
         text
     } else {
-        String::from_utf8(bytes).with_context(|| format!("reading {}", path.display()))?
+        String::from_utf8(bytes.to_vec()).context("not UTF-8")?
     };
-    RawHistory::from_file_json(&text).with_context(|| format!("parsing {}", path.display()))
+    RawHistory::from_file_json(&text).context("parsing")
 }
 
 /// The history to compute from, by Gitana's rules or git's.
 fn resolve(mode: Mode, raw: &RawHistory) -> History {
     let (history, stop) = compat::Mode::from(mode).resolve(raw);
+    warn_stop(&history, stop.as_ref());
+    history
+}
+
+/// Says where Gitana's export would have stopped, if it would have.
+fn warn_stop(history: &History, stop: Option<&ExportStop>) {
     if let Some(stop) = stop {
         warn!(
             "Warning: stopped at {} after {} files, as Gitana's export did: commit {} has an \
@@ -607,7 +656,6 @@ fn resolve(mode: Mode, raw: &RawHistory) -> History {
             &stop.commit[..stop.commit.len().min(10)],
         );
     }
-    history
 }
 
 fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
@@ -629,36 +677,21 @@ fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
 
 fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
     let initial = match (args.history, args.source) {
-        (Some(path), _) => {
-            let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            // Read once here, so that a broken file fails now, not in the page.
-            read_history_file(&path)?;
-            Some(serve::Loaded {
-                bytes,
-                source: None,
-            })
-        }
-        (None, Some(source)) => {
-            let raw = read_all_refs(&source, ui)?;
-            Some(serve::Loaded {
-                bytes: gzip_history(&raw)?,
-                source: Some(source),
-            })
-        }
+        (Some(path), _) => Some(serve::Loaded {
+            analysis: Analysis::new(read_history_file(&path)?),
+            source: None,
+        }),
+        (None, Some(source)) => Some(serve::Loaded {
+            analysis: Analysis::new(read_all_refs(&source, ui)?),
+            source: Some(source),
+        }),
         (None, None) => None,
     };
-    if !serve::HAS_WASM {
-        warn!(
-            "Warning: this binary was built without its WebAssembly package, so the page \
-             cannot compute. Run scripts/build-wasm.sh, then build busfactor-rs again."
-        );
-    }
     let data = serde_json::json!({
         "settings": report::settings(Some(&args.metric.params(mode))),
         "modes": compat::Mode::ALL.map(compat::Mode::name),
         "metrics": Strategy::ALL.map(Strategy::name),
-        "wasm": serve::HAS_WASM,
-        "history": initial.as_ref().map(|_| serve::history_path(0)),
+        "history": initial.as_ref().map(|_| 0),
         "source": initial.as_ref().and_then(|l| l.source.as_ref()).map(|s| serde_json::json!({
             "source": s.source,
             "ref": s.reference,

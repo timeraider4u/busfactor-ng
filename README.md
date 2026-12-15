@@ -12,8 +12,8 @@ Unlike the old tool it needs no Python 2.7 GUI, no Gitana and no MySQL: it
 reads the git history directly with gitoxide, from a local path or a clone of a
 URL, and writes the old tool's JSON files plus one self-contained
 `report.html`. `serve` opens the same report in the browser, where the
-bus factor is recomputed live as the mode, the metric, X or Y change, and
-where other repositories can be entered for the server to clone and read. By default its numbers match the old tool's exactly;
+server recomputes the bus factor live as the mode, the metric, X or Y change,
+and where other repositories can be entered for the server to clone and read. By default its numbers match the old tool's exactly;
 `--mode fixed` corrects the old tool's quirks and analyzes one ref instead
 (see [fixed mode](./docs/fixed-mode.md)).
 
@@ -21,19 +21,12 @@ The rewrite follows the [migration plan](./docs/migration-plan.md).
 
 ## Build busfactor-rs
 Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
-toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
+toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target
+(only for the check that the core stays free of native dependencies).
 ```bash
-./scripts/build-wasm.sh        # browser module: target/wasm/pkg/
 cargo build --release          # binary: target/release/busfactor-rs
-./scripts/check.sh             # fmt, clippy, tests, wasm32 build, wasm and serve in Firefox
+./scripts/check.sh             # fmt, clippy, tests, wasm32 build of the core, serve in Firefox
 ```
-
-`busfactor-rs` embeds the browser module that `build-wasm.sh` left in
-`target/wasm/pkg/` (or in `BUSFACTOR_WASM_PKG`) for `serve`; built without
-it, everything else works and `serve`'s page says what to do. The browser
-module needs `wasm-bindgen-cli` at the version of the
-`wasm-bindgen` crate in `Cargo.lock`; `build-wasm.sh` prints the
-`cargo install` command when it is missing.
 
 There is no hosted CI: run `./scripts/check.sh` before every commit.
 The parity tests also compare against the git-ignored baselines in
@@ -41,25 +34,21 @@ The parity tests also compare against the git-ignored baselines in
 so that a new podman run cannot overwrite them, and `repos/`, made by
 `scripts/baseline-repos.sh`. Missing ones are skipped and listed at the end of
 `check.sh`; `BUSFACTOR_REQUIRE_BASELINES=1 ./scripts/check.sh` fails on them
-instead. The last two steps use headless Firefox: the browser module must give
-every output file byte for byte as natively, for this repository's history;
-and the page of `serve`, stepping through all modes and metrics with its own
-controls, must show the native bus factor and file count, for pytest at
-depth 500 (this repository without the pytest mirror): once from a history
-file, and once entered in the page's form, where the second request must
-come from the server's cache. Both are skipped, and
-listed, without `wasm-bindgen-cli` or Firefox. For other repositories:
+instead. The last step uses headless Firefox: the page of `serve`, stepping
+through all modes and metrics with its own controls, must show the bus factor
+and file count that `compute` writes, for pytest at depth 500 (this
+repository without the pytest mirror): once from a history file, and once
+entered in the page's form, where the second request must come from the
+server's cache. It is skipped, and listed, without Firefox. For other
+repositories:
 ```bash
 busfactor-rs export --history django.json.gz path/to/django.git
-cargo run --release -p busfactor-rs-wasm --example browser-check -- \
-    target/wasm/pkg django.json.gz
 ./scripts/serve-check.sh django.json.gz
 ```
 
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
-WebAssembly-safe), `busfactor-rs-git` (git history extraction),
-`busfactor-rs-cli` (the `busfactor-rs` binary) and `busfactor-rs-wasm` (the
-core's bindings for the browser).
+WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
+`busfactor-rs-cli` (the `busfactor-rs` binary).
 
 ## Run busfactor-rs
 ```bash
@@ -72,7 +61,8 @@ busfactor-rs analyze -o out/ --depth 500 --ref origin/9.2.x \
 busfactor-rs --mode fixed analyze -o out/ path/to/repo
 # Open the result
 xdg-open out/report.html
-# Or explore it live in the browser: change mode, metric, X and Y
+# Or explore it live in the browser: change mode, metric, X and Y, or open
+# another history file, which the page sends to the server
 busfactor-rs serve path/to/repo
 busfactor-rs serve --history django.json.gz
 # Or start empty and enter repositories in the page
@@ -98,7 +88,7 @@ history it read in memory until it stops: a URL is read again only on
 | `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
 | `export <URL_OR_PATH> --history FILE` | a git repository | its history file: every branch and tag, so it serves both modes; gzip-compressed JSON |
 | `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
-| `serve [<URL_OR_PATH>]` or `serve --history FILE` | a git repository (every branch and tag), a history file, or nothing | nothing: serves a page on `http://127.0.0.1:8730/` that recomputes the bus factor in the browser and reads further repositories entered there; Ctrl+C stops it |
+| `serve [<URL_OR_PATH>]` or `serve --history FILE` | a git repository (every branch and tag), a history file, or nothing | nothing: serves a page on `http://127.0.0.1:8730/` that shows the bus factor, recomputed by the server as the page's settings change, and reads further repositories and history files entered there; Ctrl+C stops it |
 | `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
 
 The JSON files keep the old tool's names and format: `files.json`,

@@ -297,15 +297,25 @@ fn serve_answers_only_to_its_own_host_and_origin() {
         .assert()
         .success();
 
-    let mut server = std::process::Command::new(assert_cmd::cargo::cargo_bin("busfactor-rs"))
-        .env_remove("BUSFACTOR_ENV_FILE")
-        .args(["--quiet", "serve", "--no-open", "--port", "0", "--history"])
-        .arg(&history)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    /// Stops the server also when an assertion fails.
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Server(
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("busfactor-rs"))
+            .env_remove("BUSFACTOR_ENV_FILE")
+            .args(["--quiet", "serve", "--no-open", "--port", "0", "--history"])
+            .arg(&history)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut line = String::new();
-    std::io::BufReader::new(server.stdout.take().unwrap())
+    std::io::BufReader::new(server.0.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     let port: u16 = line
@@ -330,23 +340,45 @@ fn serve_answers_only_to_its_own_host_and_origin() {
         "{head}"
     );
     assert!(String::from_utf8(body).unwrap().contains("js/serve.js"));
-    let (head, body) = get("/histories/0", &format!("127.0.0.1:{port}"));
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert_eq!(body, std::fs::read(&history).unwrap());
     // DNS rebinding: another name that resolves to 127.0.0.1.
-    let (head, _) = get("/histories/0", &format!("rebind.example:{port}"));
-    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
-    // Another site posting to the server.
-    let (head, _) = http(
-        port,
-        &format!(
-            "POST /analysis HTTP/1.1\r\nHost: {own}\r\nOrigin: http://evil.example\r\n\
-             Content-Type: application/json\r\nContent-Length: 14\r\n\
-             Connection: close\r\n\r\n{{\"source\":\".\"}}"
-        ),
-    );
+    let (head, _) = get("/", &format!("rebind.example:{port}"));
     assert!(head.starts_with("HTTP/1.1 403"), "{head}");
 
-    server.kill().unwrap();
-    server.wait().unwrap();
+    let post = |path: &str, origin: &str, body: &str| {
+        http(
+            port,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {own}\r\nOrigin: {origin}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    // The page asks the server to compute, and gets what compute writes.
+    let request =
+        r#"{"history": 0, "mode": "legacy", "metric": "last_change", "x": null, "y": 0.5}"#;
+    let (head, body) = post("/compute", &format!("http://{own}"), request);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let output = root.join("computed");
+    Command::cargo_bin("busfactor-rs")
+        .unwrap()
+        .env_remove("BUSFACTOR_ENV_FILE")
+        .args(["--quiet", "compute", "--history"])
+        .args([&history, std::path::Path::new("-o"), &output])
+        .assert()
+        .success();
+    for name in ["files.json", "user_relevance.json"] {
+        assert_eq!(
+            answer["files"][name].as_str().unwrap(),
+            std::fs::read_to_string(output.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    // Another site posting to the server.
+    for path in ["/analysis", "/compute"] {
+        let (head, _) = post(path, "http://evil.example", request);
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    }
 }

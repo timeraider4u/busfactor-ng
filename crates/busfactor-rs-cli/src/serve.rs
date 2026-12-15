@@ -1,6 +1,7 @@
-//! `serve` (v2): a web server on 127.0.0.1 whose page recomputes the bus
-//! factor in WebAssembly from a history file, and asks the server to read
-//! other repositories.
+//! `serve` (v2): a web server on 127.0.0.1 whose page shows the bus factor
+//! of a history. The server computes it, natively, whenever the page's mode,
+//! metric, X or Y change, reads other repositories when the page asks, and
+//! takes history files the page uploads.
 //!
 //! There is no token: the URL is plain. Two checks keep other web pages out.
 //! A request whose Host is not 127.0.0.1 or localhost at this port is refused,
@@ -14,7 +15,8 @@
 //! read, and fetch its history. This risk is accepted: the container image
 //! (M10) is the place to isolate it.
 //!
-//! Histories are kept in memory while the server runs. A URL is cloned again
+//! Histories are kept in memory while the server runs, each mode's history
+//! resolved once (see [`Analysis`]). A URL is cloned again
 //! only when the page asks to; a local repository is read again when its
 //! branches, tags, `HEAD` or shallow boundary changed.
 
@@ -31,56 +33,34 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use busfactor_rs_core::analysis::Analysis;
+use busfactor_rs_core::compat::Mode;
+use busfactor_rs_core::metric::{Strategy, Thresholds};
 use busfactor_rs_git::CloneProgress;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::{Progress, SourceArgs, report};
 
-/// The page's entry module; it loads the WebAssembly package itself.
+/// The page's entry module.
 const SERVE_MODULE: (&str, &str) = ("serve.js", include_str!("../ui/js/serve.js"));
 
-/// The package of `scripts/build-wasm.sh`, when it was there at build time.
-#[cfg(wasm_ui)]
-const WASM_PKG: Option<[(&str, &str, &[u8]); 2]> = Some([
-    (
-        "busfactor_rs_wasm.js",
-        "text/javascript",
-        include_bytes!(concat!(env!("BUSFACTOR_WASM_PKG"), "/busfactor_rs_wasm.js")),
-    ),
-    (
-        "busfactor_rs_wasm_bg.wasm",
-        "application/wasm",
-        include_bytes!(concat!(
-            env!("BUSFACTOR_WASM_PKG"),
-            "/busfactor_rs_wasm_bg.wasm"
-        )),
-    ),
-]);
-#[cfg(not(wasm_ui))]
-const WASM_PKG: Option<[(&str, &str, &[u8]); 2]> = None;
-
-/// Whether this binary can run the page's computations.
-pub const HAS_WASM: bool = WASM_PKG.is_some();
-
-const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
-                   connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; \
+const CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
+                   style-src 'unsafe-inline'; img-src 'self' data:; \
                    frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/// The largest request body: an analysis request is a few hundred bytes.
+/// The largest request body but an upload: an analysis or compute request is
+/// a few hundred bytes.
 const BODY_LIMIT: usize = 64 * 1024;
+/// The largest history file the page can upload.
+const UPLOAD_LIMIT: usize = 512 << 20;
 
-/// A history file the server holds, gzip-compressed.
+/// A history the server holds.
 pub struct Loaded {
-    pub bytes: Vec<u8>,
+    pub analysis: Analysis,
     /// What the page sends to read the same again, for the cache; `None`
     /// for a history file from disk.
     pub source: Option<SourceArgs>,
-}
-
-/// The page's path of history number `index`.
-pub fn history_path(index: usize) -> String {
-    format!("histories/{index}")
 }
 
 struct Served {
@@ -92,7 +72,7 @@ struct Served {
 /// The histories read so far and the one analysis that may run.
 #[derive(Default)]
 struct Histories {
-    files: Vec<Bytes>,
+    files: Vec<Arc<Analysis>>,
     /// Index into `files` per [`cache_key`].
     cache: HashMap<String, usize>,
     job: Option<Job>,
@@ -135,7 +115,7 @@ impl Job {
                 "state": "running", "stage": "reading", "done": done, "total": total,
             }),
             JobState::Done { history, cached } => json!({
-                "state": "done", "history": history_path(*history), "cached": cached,
+                "state": "done", "history": history, "cached": cached,
             }),
             JobState::Failed(error) => json!({"state": "failed", "error": error}),
         };
@@ -153,7 +133,7 @@ impl Served {
     fn new(page: String, port: u16, initial: Option<Loaded>) -> Result<Self> {
         let mut histories = Histories::default();
         if let Some(loaded) = initial {
-            histories.files.push(loaded.bytes.into());
+            histories.files.push(Arc::new(loaded.analysis));
             if let Some(source) = &loaded.source {
                 histories.cache.insert(cache_key(source)?, 0);
             }
@@ -212,14 +192,22 @@ pub fn run(page: String, initial: Option<Loaded>, port: u16, open_browser: bool)
 
 async fn handle(State(served): State<Arc<Served>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let mut response = match axum::body::to_bytes(body, BODY_LIMIT).await {
-        Ok(body) => respond(
-            &served,
-            &parts.method,
-            parts.uri.path(),
-            &parts.headers,
-            &body,
-        ),
+    let limit = if parts.method == Method::POST && parts.uri.path() == "/histories" {
+        UPLOAD_LIMIT
+    } else {
+        BODY_LIMIT
+    };
+    let mut response = match axum::body::to_bytes(body, limit).await {
+        Ok(body) => {
+            respond(
+                &served,
+                &parts.method,
+                parts.uri.path(),
+                &parts.headers,
+                body,
+            )
+            .await
+        }
         Err(_) => refuse(StatusCode::PAYLOAD_TOO_LARGE, "Request too large."),
     };
     let headers = response.headers_mut();
@@ -235,12 +223,12 @@ async fn handle(State(served): State<Arc<Served>>, request: Request) -> Response
     response
 }
 
-fn respond(
+async fn respond(
     served: &Arc<Served>,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
 ) -> Response {
     if !host_allowed(headers, served.port) {
         return refuse(
@@ -252,10 +240,18 @@ fn respond(
         if !origin_allowed(headers, served.port) {
             return refuse(StatusCode::FORBIDDEN, "Origin not allowed.");
         }
-        if method == Method::POST && path == "/analysis" {
-            return start_analysis(served, headers, body);
+        if method != Method::POST {
+            return refuse(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
         }
-        return refuse(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
+        return match path {
+            "/histories" => upload(served, body).await,
+            "/analysis" | "/compute" if !json_body(headers) => {
+                refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Send JSON.")
+            }
+            "/analysis" => start_analysis(served, &body),
+            "/compute" => compute(served, &body).await,
+            _ => refuse(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
+        };
     }
     match path {
         "/" => file("text/html; charset=utf-8", served.page.clone()),
@@ -264,31 +260,129 @@ fn respond(
             json_response(StatusCode::OK, &status.unwrap_or(json!({"state": "idle"})))
         }
         _ => {
-            if let Some(name) = path.strip_prefix("/js/") {
-                let module = report::MODULES
+            let module = path.strip_prefix("/js/").and_then(|name| {
+                report::MODULES
                     .iter()
                     .chain([&SERVE_MODULE])
-                    .find(|(n, _)| *n == name);
-                if let Some((_, source)) = module {
-                    return file("text/javascript; charset=utf-8", *source);
-                }
+                    .find(|(n, _)| *n == name)
+            });
+            match module {
+                Some((_, source)) => file("text/javascript; charset=utf-8", *source),
+                None => refuse(StatusCode::NOT_FOUND, "Not found."),
             }
-            if let (Some(name), Some(pkg)) = (path.strip_prefix("/pkg/"), WASM_PKG) {
-                if let Some((_, kind, bytes)) = pkg.iter().find(|(n, _, _)| *n == name) {
-                    return file(kind, *bytes);
-                }
-            }
-            let history = path
-                .strip_prefix("/histories/")
-                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|n| n.parse::<usize>().ok())
-                .and_then(|n| served.state().files.get(n).cloned());
-            if let Some(bytes) = history {
-                return file("application/gzip", bytes);
-            }
-            refuse(StatusCode::NOT_FOUND, "Not found.")
         }
     }
+}
+
+fn json_body(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|t| t.split(';').next() == Some("application/json"))
+}
+
+/// A failed request, as JSON the page shows.
+fn failure(status: StatusCode, error: impl std::fmt::Display) -> Response {
+    json_response(
+        status,
+        &json!({"state": "failed", "error": format!("{error:#}")}),
+    )
+}
+
+/// Runs `work` on a thread of its own, off the async thread.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// Takes a history file from the page, gzip-compressed or not; answers
+/// `{"history": <number>}`.
+async fn upload(served: &Arc<Served>, body: Bytes) -> Response {
+    match off_thread(move || crate::parse_history_file(&body)).await {
+        Ok(raw) => {
+            let mut state = served.state();
+            state.files.push(Arc::new(Analysis::new(raw)));
+            let history = state.files.len() - 1;
+            json_response(StatusCode::OK, &json!({"history": history}))
+        }
+        Err(e) => failure(
+            StatusCode::BAD_REQUEST,
+            format_args!("Not a history file of busfactor-rs: {e:#}"),
+        ),
+    }
+}
+
+/// What the page asks to compute.
+struct ComputeRequest {
+    history: usize,
+    mode: Mode,
+    strategy: Strategy,
+    thresholds: Thresholds,
+}
+
+fn parse_compute(body: &[u8]) -> Result<ComputeRequest> {
+    let value: Value = serde_json::from_slice(body).context("not JSON")?;
+    let history = value["history"]
+        .as_u64()
+        .and_then(|h| usize::try_from(h).ok())
+        .context("history must be a history's number")?;
+    let mode = value["mode"]
+        .as_str()
+        .and_then(Mode::from_name)
+        .context("unknown mode")?;
+    let strategy = value["metric"]
+        .as_str()
+        .and_then(Strategy::from_name)
+        .context("unknown metric")?;
+    let share = |key: &str| -> Result<Option<f64>> {
+        match &value[key] {
+            Value::Null => Ok(None),
+            v => match v.as_f64() {
+                Some(share) if (0.0..=1.0).contains(&share) => Ok(Some(share)),
+                _ => bail!("X and Y must be between 0 and 1"),
+            },
+        }
+    };
+    Ok(ComputeRequest {
+        history,
+        mode,
+        strategy,
+        thresholds: Thresholds {
+            primary: share("x")?,
+            secondary: share("y")?.context("Y is needed")?,
+        },
+    })
+}
+
+/// The bus factor of a history, as `compute` writes it: `{"project",
+/// "reference", "files": {"files.json": "<text>", …}, "stop"}`. `stop` is
+/// `{"file", "commit"}` where Gitana's export would have stopped (legacy
+/// mode only), else null.
+async fn compute(served: &Arc<Served>, body: &[u8]) -> Response {
+    let request = match parse_compute(body) {
+        Ok(request) => request,
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
+    };
+    let Some(analysis) = served.state().files.get(request.history).cloned() else {
+        return failure(StatusCode::NOT_FOUND, "No such history.");
+    };
+    let answer = off_thread(move || {
+        let files = analysis.compute(request.mode, request.strategy, request.thresholds);
+        let files: serde_json::Map<String, Value> = files
+            .into_iter()
+            .map(|(name, text)| (name.to_owned(), text.into()))
+            .collect();
+        let stop = analysis.history(request.mode).1;
+        json!({
+            "project": analysis.project(),
+            "reference": analysis.reference(),
+            "files": files,
+            "stop": stop.map(|s| json!({"file": s.file, "commit": s.commit})),
+        })
+    })
+    .await;
+    json_response(StatusCode::OK, &answer)
 }
 
 /// What the page sends to analyze a repository.
@@ -331,22 +425,10 @@ fn parse_request(body: &[u8]) -> Result<AnalysisRequest> {
     })
 }
 
-fn start_analysis(served: &Arc<Served>, headers: &HeaderMap, body: &[u8]) -> Response {
-    let json_body = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|t| t.split(';').next() == Some("application/json"));
-    if !json_body {
-        return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Send JSON.");
-    }
+fn start_analysis(served: &Arc<Served>, body: &[u8]) -> Response {
     let request = match parse_request(body) {
         Ok(request) => request,
-        Err(e) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &json!({"state": "failed", "error": format!("{e:#}")}),
-            );
-        }
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
     };
     let mut state = served.state();
     if let Some(job) = state.job.as_ref().filter(|j| j.running()) {
@@ -387,9 +469,8 @@ fn analyze(served: &Served, id: u64, request: &AnalysisRequest) -> Result<(usize
         }
     }
     let raw = crate::read_all_refs(&request.source, &JobProgress { served, id })?;
-    let bytes = crate::gzip_history(&raw)?;
     let mut state = served.state();
-    state.files.push(bytes.into());
+    state.files.push(Arc::new(Analysis::new(raw)));
     let index = state.files.len() - 1;
     state.cache.insert(key, index);
     Ok((index, false))
@@ -487,6 +568,8 @@ fn origin_allowed(headers: &HeaderMap, port: u16) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use busfactor_rs_core::history::RawHistory;
+
     use super::*;
 
     type Headers<'a> = &'a [(header::HeaderName, &'static str)];
@@ -498,16 +581,53 @@ mod tests {
             .collect()
     }
 
+    /// This repository.
+    const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+    /// This repository's history, read once.
+    fn own_history() -> &'static RawHistory {
+        static RAW: std::sync::OnceLock<RawHistory> = std::sync::OnceLock::new();
+        RAW.get_or_init(|| {
+            busfactor_rs_git::extract(Path::new(REPO), None).expect("this repository reads")
+        })
+    }
+
+    /// A server whose history 0 is a tiny one.
     fn served() -> Arc<Served> {
+        let raw = RawHistory {
+            project: "tiny".into(),
+            reference: 0,
+            refs: vec!["origin/main".into()],
+            commits: Vec::new(),
+            mailmap: None,
+            tip_files: Vec::new(),
+        };
         let initial = Loaded {
-            bytes: vec![0x1f, 0x8b],
+            analysis: Analysis::new(raw),
             source: None,
         };
         Arc::new(Served::new("page".into(), 4000, Some(initial)).expect("no source to key"))
     }
 
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(future)
+    }
+
+    fn send(
+        served: &Arc<Served>,
+        method: Method,
+        path: &str,
+        h: Headers<'_>,
+        body: impl Into<Bytes>,
+    ) -> Response {
+        block_on(respond(served, &method, path, &headers(h), body.into()))
+    }
+
     fn request(served: &Arc<Served>, method: Method, path: &str, h: Headers<'_>) -> Response {
-        respond(served, &method, path, &headers(h), b"")
+        send(served, method, path, h, Bytes::new())
     }
 
     fn status(method: Method, path: &str, h: Headers<'_>) -> StatusCode {
@@ -521,25 +641,20 @@ mod tests {
         (header::CONTENT_TYPE, "application/json"),
     ];
 
-    /// Posts `body` to /analysis as the page does.
-    fn post(served: &Arc<Served>, body: &Value) -> (StatusCode, Value) {
-        let response = respond(
-            served,
-            &Method::POST,
-            "/analysis",
-            &headers(&PAGE),
-            body.to_string().as_bytes(),
-        );
+    /// Posts `body` to `path` as the page does.
+    fn post_to(served: &Arc<Served>, path: &str, body: &Value) -> (StatusCode, Value) {
+        let response = send(served, Method::POST, path, &PAGE, body.to_string());
         (response.status(), body_json(response))
     }
 
+    /// Posts `body` to /analysis as the page does.
+    fn post(served: &Arc<Served>, body: &Value) -> (StatusCode, Value) {
+        post_to(served, "/analysis", body)
+    }
+
     fn body_json(response: Response) -> Value {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("a runtime");
-        let bytes = runtime
-            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
-            .expect("a body");
+        let bytes =
+            block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).expect("a body");
         serde_json::from_slice(&bytes).expect("JSON")
     }
 
@@ -610,25 +725,17 @@ mod tests {
     }
 
     #[test]
-    fn serves_page_histories_and_modules() {
+    fn serves_page_and_modules() {
         let host = [(header::HOST, "localhost:4000")];
-        for path in [
-            "/",
-            "/analysis",
-            "/histories/0",
-            "/js/report.js",
-            "/js/serve.js",
-        ] {
+        for path in ["/", "/analysis", "/js/report.js", "/js/serve.js"] {
             assert_eq!(status(Method::GET, path, &host), StatusCode::OK, "{path}");
         }
         for path in [
             "/js/",
             "/js/../serve.rs",
-            "/history",
-            "/histories/1",
-            "/histories/+0",
-            "/histories/0/",
+            "/histories/0",
             "/report.html",
+            "/pkg/busfactor_rs_wasm.js",
         ] {
             assert_eq!(
                 status(Method::GET, path, &host),
@@ -636,15 +743,83 @@ mod tests {
                 "{path}"
             );
         }
-        let pkg = if HAS_WASM {
-            StatusCode::OK
-        } else {
-            StatusCode::NOT_FOUND
-        };
-        assert_eq!(
-            status(Method::GET, "/pkg/busfactor_rs_wasm_bg.wasm", &host),
-            pkg
+    }
+
+    #[test]
+    fn computes_as_the_cli_does() {
+        let served = served();
+        let gz = crate::gzip_history(own_history()).expect("gzip");
+        let upload = send(&served, Method::POST, "/histories", &PAGE, gz);
+        assert_eq!(upload.status(), StatusCode::OK);
+        assert_eq!(body_json(upload), json!({"history": 1}));
+
+        let own = Analysis::new(own_history().clone());
+        for mode in Mode::ALL {
+            for strategy in Strategy::ALL {
+                let request = json!({
+                    "history": 1, "mode": mode.name(), "metric": strategy.name(),
+                    "x": null, "y": 0.5,
+                });
+                let (status, answer) = post_to(&served, "/compute", &request);
+                assert_eq!(status, StatusCode::OK, "{request}");
+                let thresholds = Thresholds {
+                    primary: None,
+                    secondary: 0.5,
+                };
+                for (name, text) in own.compute(mode, strategy, thresholds) {
+                    assert_eq!(answer["files"][name], json!(text), "{request} {name}");
+                }
+                assert_eq!(answer["project"], own.project());
+                assert_eq!(answer["reference"], own.reference());
+                assert_eq!(answer["stop"], Value::Null);
+            }
+        }
+        let (status, answer) = post_to(
+            &served,
+            "/compute",
+            &json!({"history": 0, "mode": "fixed", "metric": "last_change", "x": 0.25, "y": 1}),
         );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["project"], "tiny");
+    }
+
+    #[test]
+    fn compute_and_upload_requests_are_checked() {
+        let served = served();
+        let ok =
+            json!({"history": 0, "mode": "legacy", "metric": "last_change", "x": null, "y": 0.5});
+        let with = |key: &str, value: Value| {
+            let mut body = ok.clone();
+            body[key] = value;
+            body
+        };
+        for body in [
+            with("mode", json!("modern")),
+            with("metric", json!("lines")),
+            with("x", json!(1.5)),
+            with("y", json!(-0.1)),
+            with("y", Value::Null),
+            with("x", json!("0.5")),
+            with("history", json!("0")),
+        ] {
+            let (status, answer) = post_to(&served, "/compute", &body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(answer["state"], "failed", "{body}");
+        }
+        let (status, _) = post_to(&served, "/compute", &with("history", json!(1)));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let form = [HOST, (header::ORIGIN, "http://127.0.0.1:4000")];
+        let plain = send(&served, Method::POST, "/compute", &form, ok.to_string());
+        assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let elsewhere = [HOST, (header::ORIGIN, "http://127.0.0.1:4001")];
+        let foreign = send(&served, Method::POST, "/histories", &elsewhere, "{}");
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+        for body in [&b"{}"[..], b"\x1f\x8b broken", b"not json"] {
+            let response = send(&served, Method::POST, "/histories", &PAGE, body);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(served.state().files.len(), 1);
     }
 
     #[test]
@@ -687,31 +862,33 @@ mod tests {
     #[test]
     fn analyzes_a_local_repository_once_and_reports_failures() {
         let served = served();
-        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let repo = REPO;
         let (status, answer) = post(&served, &json!({"source": repo}));
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(answer["state"], "running");
         let done = wait(&served);
         assert_eq!(done["state"], "done", "{done}");
         assert_eq!(done["cached"], false);
-        let path = done["history"].as_str().expect("a path").to_owned();
-        assert_eq!(path, "histories/1");
-        let response = request(&served, Method::GET, &format!("/{path}"), &[HOST]);
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(done["history"], 1);
+        assert_eq!(
+            served.state().files[1].project(),
+            own_history().project,
+            "{done}"
+        );
 
         // The refs did not change, so the same history comes back.
         post(&served, &json!({"source": repo, "ref": null}));
         let again = wait(&served);
         assert_eq!(
             (&again["history"], &again["cached"]),
-            (&json!(path), &json!(true))
+            (&json!(1), &json!(true))
         );
         // Unless the page asks to read it again.
         post(&served, &json!({"source": repo, "again": true}));
         let fresh = wait(&served);
         assert_eq!(
             (&fresh["history"], &fresh["cached"]),
-            (&json!("histories/2"), &json!(false))
+            (&json!(2), &json!(false))
         );
 
         post(&served, &json!({"source": repo, "ref": "no-such-branch"}));

@@ -10,6 +10,7 @@ use gix_mailmap::Snapshot;
 
 use crate::history::{self, Change, Commit, History, Identity, RawHistory};
 use crate::legacy::{self, ExportStop};
+use crate::metric::{Params, Strategy, Thresholds};
 
 /// `--mode` (D18): which rules turn git's history into the metric's input,
 /// and which compat flags the metric runs with.
@@ -40,6 +41,15 @@ impl Mode {
         match self {
             Mode::Legacy => Compat::LEGACY,
             Mode::Fixed => Compat::FIXED,
+        }
+    }
+
+    /// The metric's parameters in this mode.
+    pub fn params(self, strategy: Strategy, thresholds: Thresholds) -> Params {
+        Params {
+            strategy,
+            thresholds,
+            compat: self.compat(),
         }
     }
 
