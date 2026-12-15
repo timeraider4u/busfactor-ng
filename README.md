@@ -1,16 +1,25 @@
 # busfactor-ng
 Modernize https://github.com/SOM-Research/busfactor
 
-The Rust rewrite (`busfactor-rs`) follows the [migration plan](./docs/migration-plan.md).
+## What busfactor-rs is
+`busfactor-rs` is a Rust rewrite of the old busfactor tool. It measures, per
+file, directory, extension and repository, how knowledge is spread over the
+developers of a git repository: who the primary experts are and how few people
+would have to leave before a part of the code has no expert left (the bus
+factor).
 
-## Old tools
-Checked out next to the code for reference (git-ignored, clone them yourself):
+Unlike the old tool it needs no Python 2.7 GUI, no Gitana and no MySQL: it
+reads the git history directly with gitoxide, from a local path or a clone of a
+URL, and writes the old tool's JSON files plus one self-contained
+`report.html`. Its numbers match the old tool's exactly.
 
-| Directory | Repository | Used for |
-| --- | --- | --- |
-| `busfactor/` | https://github.com/SOM-Research/busfactor | the metric (`bus_factor_metric.py`), GUI and viewer |
-| `Gitana/` | https://github.com/valeriocos/Gitana | git import into MySQL and the `repo_data.json` export |
-| `busfactor_demo/` | https://github.com/atlanmod/busfactor_demo | older demo with evaluation results |
+```bash
+busfactor-rs analyze -o out/ https://github.com/pytest-dev/pytest.git
+busfactor-rs compute ...   # from Gitana's repo_data.json instead of git
+busfactor-rs export ...    # a repository's history as Gitana's repo_data.json
+```
+
+The rewrite follows the [migration plan](./docs/migration-plan.md).
 
 ## Build busfactor-rs
 Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
@@ -31,7 +40,16 @@ Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
 WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
 `busfactor-rs-cli` (the `busfactor-rs` binary).
 
-## How-to run old busfactor GUI tool inside podman (on Linux Mint)
+## Old tools
+Checked out next to the code for reference (git-ignored, clone them yourself):
+
+| Directory | Repository | Used for |
+| --- | --- | --- |
+| `busfactor/` | https://github.com/SOM-Research/busfactor | the metric (`bus_factor_metric.py`), GUI and viewer |
+| `Gitana/` | https://github.com/valeriocos/Gitana | git import into MySQL and the `repo_data.json` export |
+| `busfactor_demo/` | https://github.com/atlanmod/busfactor_demo | older demo with evaluation results |
+
+### How-to run old busfactor GUI tool inside podman (on Linux Mint)
 Running the old `python 2.7` GUI tool from https://github.com/SOM-Research/busfactor.git
 ```bash
 cd ./old-busfactor-podman
@@ -101,7 +119,7 @@ What podman compose stack will do:
     ```
 1. You can find exported JSON files and HTML report inside `output` sub-directories.
 
-### Run it on pytest-dev/pytest
+#### Run it on pytest-dev/pytest
 Use settings from `old-busfactor-podman/.env.pytest`, e.g.,: 
 ```bash
 cd ./old-busfactor-podman
@@ -110,7 +128,7 @@ cp .env.pytest .env
 ./start.sh
 ```
 
-### Run it on django/django
+#### Run it on django/django
 Use settings from `old-busfactor-podman/.env.django`, e.g.,: 
 ```bash
 cd ./old-busfactor-podman
@@ -119,7 +137,7 @@ cp .env.django .env
 ./start.sh
 ```
 
-## Stop old busfactor GUI tool
+### Stop old busfactor GUI tool
 ```bash
 cd ./old-busfactor-podman
 ./old-busfactor-podman/stop.sh
