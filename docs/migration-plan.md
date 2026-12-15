@@ -250,7 +250,7 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] History file format: gzip-compressed JSON with a format name and version. Django's full history takes 2.9 MB (plain JSON 27 MB, binary 12.8 MB, binary + zstd 2.5 MB)
     - [x] Browser check in `scripts/check.sh`: headless Firefox gives byte-identical output files for busfactor, pytest and django (both modes, 4 metrics, 2 X/Y pairs). A recompute of django takes about 0.12 s in the browser, 0.08 s natively
 - [ ] **M7 serve**
-    - [ ] Localhost only, with a token in the URL
+    - [ ] Localhost only, no token: a plain URL. Requests whose Host is not 127.0.0.1 or localhost are refused, and requests that change anything must come from the page's own Origin
     - [ ] Opens the default browser and loads a history file
     - [ ] Recomputes live when X, Y or the metric change
 - [ ] **M8 Analyze from the page**
