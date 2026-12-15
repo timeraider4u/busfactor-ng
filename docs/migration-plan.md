@@ -287,6 +287,12 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 - [ ] Line-level detail (D6)
 - [ ] Filters (D9)
 - [ ] A new versioned output format (D8)
+- [ ] **M11 Re-discuss WebAssembly and GitHub Pages hosting** (optional)
+
+    Done when D1 and D11 are discussed again and settled either way: kept as they are, or new milestones planned for a static page on GitHub Pages that recomputes in the browser.
+
+    - [ ] A WebAssembly build of busfactor-rs-core for the browser. The wasm32 build check that M9 keeps leaves this open
+    - [ ] Where the history comes from on GitHub Pages: a history file opened from disk, since browsers cannot clone from github.com without a CORS proxy. Also to re-discuss, nothing decided yet: cloning Git repositories in the browser through a CORS proxy, e.g. isomorphic-git's community CORS proxy (cors.isomorphic-git.org)
 
 ## Sources
 
