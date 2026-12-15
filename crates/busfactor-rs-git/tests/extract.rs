@@ -286,10 +286,49 @@ fn clone_reports_progress_and_finds_the_default_branch() {
         &mut |step| steps.push(step.clone()),
     )
     .unwrap();
-    // gix writes origin/HEAD as a plain ref; HEAD names the default branch.
+    // origin/HEAD names the default branch, as after `git clone`.
+    let origin_head = Command::new("git")
+        .args(["symbolic-ref", "refs/remotes/origin/HEAD"])
+        .current_dir(dir.join("clone"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&origin_head.stdout).trim(),
+        "refs/remotes/origin/main"
+    );
     let raw = busfactor_rs_git::extract(&dir.join("clone"), None).unwrap();
     assert_eq!(raw.refs, ["origin/main", "origin/side"]);
     assert_eq!(raw.ref_name(raw.reference), "origin/main");
     // A clone this small may end before the first report; none is made up.
     assert!(steps.iter().all(|s| s.total.is_none_or(|t| s.done <= t)));
+}
+
+#[test]
+fn without_origin_head_a_ref_must_be_named() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-no-origin-head");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    sample_repo(&dir);
+    // As after `git remote add` and `git fetch`: no origin/HEAD, and HEAD on
+    // a branch that is not the remote's default.
+    git(
+        &dir,
+        &["update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD"],
+        CY,
+        6,
+    );
+    git(
+        &dir,
+        &["update-ref", "refs/remotes/origin/side", "side"],
+        CY,
+        6,
+    );
+    git(&dir, &["checkout", "-q", "side"], CY, 6);
+    let error = busfactor_rs_git::extract(&dir, None).unwrap_err();
+    assert!(
+        matches!(error, busfactor_rs_git::Error::NoDefaultRef(_)),
+        "{error}"
+    );
+    let raw = busfactor_rs_git::extract(&dir, Some("origin/side")).unwrap();
+    assert_eq!(raw.ref_name(raw.reference), "origin/side");
 }

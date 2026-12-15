@@ -173,7 +173,48 @@ fn fetch(
     let (repo, _) = prepare
         .fetch_only(progress, &interrupt)
         .context(|| format!("fetching {url}"))?;
-    drop(repo);
+    point_origin_head(&repo)
+}
+
+/// Makes `origin/HEAD` name the remote's default branch, as `git clone`
+/// does. gix stores only its commit id, which says nothing about the branch;
+/// the clone's own `HEAD` names it.
+fn point_origin_head(repo: &Repository) -> Result<(), Error> {
+    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
+    use gix::refs::{FullName, Target};
+
+    let Some(head) = repo.head_name().context(|| "reading HEAD".into())? else {
+        return Ok(());
+    };
+    let Some(branch) = head
+        .as_bstr()
+        .to_str_lossy()
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let tracking = format!("refs/remotes/origin/{branch}");
+    if repo
+        .try_find_reference(tracking.as_str())
+        .context(|| format!("looking up {tracking}"))?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let target = FullName::try_from(tracking.as_str()).context(|| format!("naming {tracking}"))?;
+    let name =
+        FullName::try_from("refs/remotes/origin/HEAD").context(|| "naming origin/HEAD".into())?;
+    repo.edit_reference(RefEdit {
+        change: Change::Update {
+            log: LogChange::default(),
+            expected: PreviousValue::Any,
+            new: Target::Symbolic(target),
+        },
+        name,
+        deref: false,
+    })
+    .context(|| "writing refs/remotes/origin/HEAD".into())?;
     Ok(())
 }
 
@@ -397,20 +438,16 @@ fn list_refs(repo: &Repository) -> Result<Vec<(String, ObjectId)>, Error> {
     Ok(refs)
 }
 
-/// `origin/HEAD`'s target, e.g. `origin/main`. When `origin/HEAD` is not
-/// symbolic, as in gix's clones, the branch `HEAD` is on: in a clone that is
-/// the remote's default, `origin/<branch>`; without remote-tracking branches,
-/// the local branch itself.
+/// `origin/HEAD`'s target, e.g. `origin/main`; for a repository without
+/// remote-tracking branches, the branch `HEAD` is on.
 fn default_ref(repo: &Repository, refs: &[(String, ObjectId)]) -> Option<String> {
     let short = |r: gix::Reference<'_>| -> Option<String> {
         let name = r.target().try_name()?.as_bstr().to_str_lossy().into_owned();
-        let candidates = match name.strip_prefix("refs/heads/") {
-            Some(branch) => vec![branch.to_owned(), format!("origin/{branch}")],
-            None => vec![name.strip_prefix("refs/remotes/")?.to_owned()],
-        };
-        candidates
-            .into_iter()
-            .find(|c| refs.iter().any(|(n, _)| n == c))
+        let name = name
+            .strip_prefix("refs/remotes/")
+            .or_else(|| name.strip_prefix("refs/heads/"))?
+            .to_owned();
+        refs.iter().any(|(n, _)| *n == name).then_some(name)
     };
     repo.find_reference("refs/remotes/origin/HEAD")
         .ok()
