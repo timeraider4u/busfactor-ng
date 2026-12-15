@@ -1,63 +1,120 @@
-//! `busfactor-rs` command-line tool. `analyze` and `report` arrive with M3–M4.
+//! `busfactor-rs` command-line tool. The HTML report arrives with M4.
+//!
+//! Options can also come from `BUSFACTOR_*` environment variables and from a
+//! `.env` file (D13). Precedence: command line, environment, `.env`,
+//! defaults.
 
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use busfactor_rs_core::compat::Compat;
+use busfactor_rs_core::history::RawHistory;
 use busfactor_rs_core::legacy;
 use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
-use clap::{Parser, Subcommand, ValueEnum};
+use busfactor_rs_git::CloneOptions;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+use tracing::info;
 
 /// Bus factor analysis of git repositories.
 #[derive(Debug, Parser)]
 #[command(name = "busfactor-rs", version, about)]
 struct Cli {
+    /// Read settings from this file [default: .env in the current
+    /// directory, if present].
+    #[arg(long, global = true, value_name = "FILE", env = "BUSFACTOR_ENV_FILE")]
+    env_file: Option<PathBuf>,
+    /// Print only errors.
+    #[arg(short, long, global = true)]
+    quiet: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Compute the bus factor from an existing history and write the old
+    /// Analyze a repository and write the old tool's JSON files.
+    Analyze(AnalyzeArgs),
+    /// Compute the bus factor from Gitana's repo_data.json and write the old
     /// tool's JSON files.
     Compute(ComputeArgs),
-    /// Read a local git repository and write its history as Gitana's
-    /// repo_data.json, for checking against the old tool.
+    /// Write a repository's history as Gitana's repo_data.json, for checking
+    /// against the old tool.
     Export(ExportArgs),
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Args)]
+struct AnalyzeArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    #[command(flatten)]
+    metric: MetricArgs,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
+struct ComputeArgs {
+    /// Gitana's repo_data.json, as exported for the old busfactor tool.
+    #[arg(long, value_name = "FILE", env = "BUSFACTOR_LEGACY_JSON")]
+    legacy_json: PathBuf,
+    #[command(flatten)]
+    metric: MetricArgs,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
+#[derive(Debug, Args)]
 struct ExportArgs {
-    /// Path of the git repository.
-    repo: PathBuf,
-    /// Ref to analyze, e.g. origin/main or a tag [default: origin/HEAD's
-    /// target].
-    #[arg(long = "ref", value_name = "REF")]
-    reference: Option<String>,
+    #[command(flatten)]
+    source: SourceArgs,
     /// Where to write repo_data.json.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "BUSFACTOR_LEGACY_JSON")]
     legacy_json: PathBuf,
 }
 
-#[derive(Debug, clap::Args)]
-struct ComputeArgs {
-    /// Gitana's repo_data.json, as exported for the old busfactor tool.
-    #[arg(long, value_name = "FILE")]
-    legacy_json: PathBuf,
+#[derive(Debug, Args)]
+struct SourceArgs {
+    /// Repository URL (https://, ssh://, file://), or path of a local
+    /// repository, which is read in place.
+    #[arg(value_name = "URL_OR_PATH", env = "BUSFACTOR_REPO")]
+    source: String,
+    /// Ref to analyze: a remote-tracking branch like origin/main, or a tag
+    /// [default: origin/HEAD's target]. When cloning origin/<branch>, only
+    /// that branch is fetched, with the tags in its history.
+    #[arg(long = "ref", value_name = "REF", env = "BUSFACTOR_REF")]
+    reference: Option<String>,
+    /// Clone only this many commits of each ref (URLs only).
+    #[arg(long, value_name = "N", env = "BUSFACTOR_DEPTH")]
+    depth: Option<NonZeroU32>,
+    /// Keep the clone in this new directory instead of a temporary one.
+    #[arg(long, value_name = "DIR", env = "BUSFACTOR_CLONE_DIR")]
+    clone_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct MetricArgs {
     /// How changes turn into knowledge.
-    #[arg(long, value_enum, default_value_t = MetricArg::LastChange)]
+    #[arg(long, value_enum, default_value_t = MetricArg::LastChange, env = "BUSFACTOR_METRIC")]
     metric: MetricArg,
     /// X: share (0–1) an author needs to be a primary expert [default: 1/D,
     /// with D the number of authors of the artifact].
-    #[arg(short = 'x', long, value_name = "X", value_parser = share)]
+    #[arg(short = 'x', long, value_name = "X", value_parser = share, env = "BUSFACTOR_X")]
     primary: Option<f64>,
     /// Y: share (0–1) of the primary experts' mean an author needs to be in
     /// the bus factor.
-    #[arg(short = 'y', long, value_name = "Y", default_value_t = 0.5, value_parser = share)]
+    #[arg(short = 'y', long, value_name = "Y", default_value_t = 0.5, value_parser = share, env = "BUSFACTOR_Y")]
     secondary: f64,
+}
+
+#[derive(Debug, Args)]
+struct OutputArgs {
     /// Directory for the JSON files; created if missing.
-    #[arg(short, long, value_name = "DIR")]
+    #[arg(short, long, value_name = "DIR", env = "BUSFACTOR_OUTPUT")]
     output: PathBuf,
 }
 
@@ -80,6 +137,19 @@ impl From<MetricArg> for Strategy {
     }
 }
 
+impl MetricArgs {
+    fn params(&self) -> Params {
+        Params {
+            strategy: self.metric.into(),
+            thresholds: Thresholds {
+                primary: self.primary,
+                secondary: self.secondary,
+            },
+            ..Params::default()
+        }
+    }
+}
+
 fn share(s: &str) -> Result<f64> {
     let v: f64 = s.parse()?;
     if !(0.0..=1.0).contains(&v) {
@@ -89,10 +159,179 @@ fn share(s: &str) -> Result<f64> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    load_env_file()?;
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .without_time()
+        .with_target(false)
+        .with_level(false)
+        .with_max_level(if cli.quiet {
+            tracing::Level::ERROR
+        } else {
+            tracing::Level::INFO
+        })
+        .init();
+    let ui = Ui { quiet: cli.quiet };
+    match cli.command {
+        Command::Analyze(args) => analyze(args, &ui),
         Command::Compute(args) => compute(args),
-        Command::Export(args) => export(args),
+        Command::Export(args) => export(args, &ui),
     }
+}
+
+/// Loads `--env-file`, `BUSFACTOR_ENV_FILE` or `./.env` into the
+/// environment before parsing, without overriding variables already set.
+fn load_env_file() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut explicit: Option<OsString> = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--env-file" {
+            explicit = args.next();
+        } else if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix("--env-file=")) {
+            explicit = Some(value.into());
+        }
+    }
+    let explicit = explicit.or_else(|| std::env::var_os("BUSFACTOR_ENV_FILE"));
+    match explicit {
+        Some(path) => {
+            dotenvy::from_path(&path)
+                .with_context(|| format!("reading {}", Path::new(&path).display()))?;
+        }
+        None if Path::new(".env").is_file() => {
+            dotenvy::from_path(".env").context("reading .env")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Progress display on stderr; hidden with `--quiet` or without a terminal.
+struct Ui {
+    quiet: bool,
+}
+
+impl Ui {
+    fn spinner(&self, message: String) -> ProgressBar {
+        let bar = if self.quiet {
+            ProgressBar::hidden()
+        } else {
+            ProgressBar::new_spinner()
+        };
+        bar.set_style(ProgressStyle::with_template("{spinner} {msg} {elapsed}").expect("valid"));
+        bar.set_message(message);
+        bar.enable_steady_tick(Duration::from_millis(120));
+        bar
+    }
+
+    fn bar(&self, message: &'static str) -> ProgressBar {
+        let bar = if self.quiet {
+            ProgressBar::hidden()
+        } else {
+            ProgressBar::new(0)
+        };
+        bar.set_style(
+            ProgressStyle::with_template("{msg} [{bar:30}] {pos}/{len} {elapsed}")
+                .expect("valid")
+                .progress_chars("=> "),
+        );
+        bar.set_message(message);
+        bar
+    }
+}
+
+fn seconds(since: Instant) -> String {
+    format!("{:.1} s", since.elapsed().as_secs_f64())
+}
+
+/// Clones when the source is a URL, then reads the history.
+fn read_source(args: &SourceArgs, ui: &Ui) -> Result<RawHistory> {
+    let local = Path::new(&args.source);
+    let _temp;
+    let repo: PathBuf = if local.exists() {
+        if args.depth.is_some() {
+            bail!(
+                "--depth needs a URL; to clone a local repository use file://{}",
+                local.canonicalize()?.display()
+            );
+        }
+        local.to_owned()
+    } else {
+        let dest = match &args.clone_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                _temp = tempfile::Builder::new()
+                    .prefix("busfactor-rs-")
+                    .tempdir()
+                    .context("creating a temporary directory")?;
+                _temp.path().join("repo")
+            }
+        };
+        let options = CloneOptions {
+            branch: args
+                .reference
+                .as_deref()
+                .and_then(|r| r.strip_prefix("origin/"))
+                .map(str::to_owned),
+            depth: args.depth,
+        };
+        let started = Instant::now();
+        let spinner = ui.spinner(format!("Cloning {}", args.source));
+        let cloned = busfactor_rs_git::clone(&args.source, &dest, &options);
+        spinner.finish_and_clear();
+        cloned?;
+        info!("Cloned {} in {}", args.source, seconds(started));
+        dest
+    };
+
+    let started = Instant::now();
+    let bar = ui.bar("Reading commits");
+    let raw = busfactor_rs_git::extract_with_progress(
+        &repo,
+        args.reference.as_deref(),
+        &mut |done, total| {
+            bar.set_length(total as u64);
+            bar.set_position(done as u64);
+        },
+    );
+    bar.finish_and_clear();
+    let raw = raw?;
+    info!(
+        "Read {} commits on {} refs in {}, analyzing {}",
+        raw.commits.len(),
+        raw.refs.len(),
+        seconds(started),
+        raw.ref_name(raw.reference)
+    );
+    Ok(raw)
+}
+
+fn write_results(
+    history: &busfactor_rs_core::history::History,
+    params: &Params,
+    output: &Path,
+) -> Result<()> {
+    let results = metric::compute(history, params);
+    fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
+    for (name, content) in legacy::output_files(history, &results) {
+        let path = output.join(name);
+        fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    }
+    info!(
+        "Wrote the bus factor of {} files to {}",
+        history.files.len(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn analyze(args: AnalyzeArgs, ui: &Ui) -> Result<()> {
+    let raw = read_source(&args.source, ui)?;
+    let history = legacy::resolve(&raw);
+    write_results(&history, &args.metric.params(), &args.output.output)
 }
 
 fn compute(args: ComputeArgs) -> Result<()> {
@@ -101,29 +340,19 @@ fn compute(args: ComputeArgs) -> Result<()> {
     let history = legacy::read_repo_data(&text)
         .with_context(|| format!("parsing {}", args.legacy_json.display()))?;
     drop(text);
-    let params = Params {
-        strategy: args.metric.into(),
-        thresholds: Thresholds {
-            primary: args.primary,
-            secondary: args.secondary,
-        },
-        ..Params::default()
-    };
-    let results = metric::compute(&history, &params);
-    fs::create_dir_all(&args.output)
-        .with_context(|| format!("creating {}", args.output.display()))?;
-    for (name, content) in legacy::output_files(&history, &results) {
-        let path = args.output.join(name);
-        fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
-    }
-    Ok(())
+    write_results(&history, &args.metric.params(), &args.output.output)
 }
 
-fn export(args: ExportArgs) -> Result<()> {
-    let raw = busfactor_rs_git::extract(&args.repo, args.reference.as_deref())?;
+fn export(args: ExportArgs, ui: &Ui) -> Result<()> {
+    let raw = read_source(&args.source, ui)?;
     let history = legacy::resolve(&raw);
     let text = legacy::write_repo_data(&history, &Compat::LEGACY);
     fs::write(&args.legacy_json, text)
         .with_context(|| format!("writing {}", args.legacy_json.display()))?;
+    info!(
+        "Wrote {} files to {}",
+        history.files.len(),
+        args.legacy_json.display()
+    );
     Ok(())
 }

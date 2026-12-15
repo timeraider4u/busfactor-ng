@@ -163,3 +163,19 @@ fn resolves_like_gitana() {
     let renamer = h.files[1].changes[0].commit as usize;
     assert_eq!(ids[renamer][0].name, "Ann");
 }
+
+#[test]
+fn a_repository_without_remotes_uses_its_local_branches() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-local");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "trunk"], ANN, 1);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git(&dir, &["add", "a.txt"], ANN, 1);
+    git(&dir, &["commit", "-q", "-m", "c1"], ANN, 1);
+    git(&dir, &["branch", "other"], ANN, 1);
+    git(&dir, &["tag", "v1"], ANN, 1);
+    let raw = busfactor_rs_git::extract(&dir, None).unwrap();
+    assert_eq!(raw.refs, ["other", "trunk", "v1"]);
+    assert_eq!(raw.ref_name(raw.reference), "trunk");
+}

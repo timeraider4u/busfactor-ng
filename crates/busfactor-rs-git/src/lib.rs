@@ -2,7 +2,8 @@
 //!
 //! Reports what git says, the way Gitana collected it:
 //! - refs are the remote-tracking branches (without `<remote>/HEAD`) and the
-//!   tags, named `origin/main` and `v1.0` as GitPython names them;
+//!   tags, named `origin/main` and `v1.0` as GitPython names them; a
+//!   repository without remote-tracking branches uses its local ones;
 //! - each commit lists every ref whose history contains it;
 //! - changes are taken against the only parent, with git's default rename
 //!   detection (50% similarity, no copies, at most 400 candidates as in
@@ -12,7 +13,9 @@
 //! - line counts follow `git diff --numstat`.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use busfactor_rs_core::history::{
     ChangeKind, Commit, Identity, PathChange, RawCommit, RawHistory, RefId,
@@ -30,11 +33,11 @@ pub enum Error {
         context: String,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("no remote-tracking branches or tags in {0}")]
+    #[error("no branches or tags in {0}")]
     NoRefs(String),
     #[error("ref {wanted:?} not found; available: {available}")]
     UnknownRef { wanted: String, available: String },
-    #[error("no default ref: {0} has no origin/HEAD, pass a ref")]
+    #[error("no default ref in {0}: pass one")]
     NoDefaultRef(String),
 }
 
@@ -52,6 +55,44 @@ impl<T, E: std::error::Error + Send + Sync + 'static> Context<T> for Result<T, E
     }
 }
 
+/// What to fetch when cloning.
+#[derive(Debug, Clone, Default)]
+pub struct CloneOptions {
+    /// Fetch only this branch of the remote, as `git clone --single-branch
+    /// --branch`, with the tags in its history. All branches when `None`.
+    pub branch: Option<String>,
+    /// Fetch only this many commits of each ref, as `git clone --depth`.
+    pub depth: Option<NonZeroU32>,
+}
+
+/// Clones `url` into `dest` without checking out files; `extract` reads
+/// the result.
+pub fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(), Error> {
+    use gix::remote::Direction;
+    use gix::remote::fetch::{Shallow, Tags};
+
+    let mut prepare = gix::prepare_clone(url, dest).context(|| format!("cloning {url}"))?;
+    if let Some(depth) = options.depth {
+        prepare = prepare.with_shallow(Shallow::DepthAtRemote(depth));
+    }
+    if let Some(branch) = &options.branch {
+        let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        prepare = prepare
+            .with_ref_name(Some(branch.as_str()))
+            .context(|| format!("branch {branch}"))?
+            .configure_remote(move |mut remote| {
+                remote.replace_refspecs([spec.as_str()], Direction::Fetch)?;
+                Ok(remote.with_fetch_tags(Tags::Included))
+            });
+    }
+    let interrupt = AtomicBool::new(false);
+    let (repo, _) = prepare
+        .fetch_only(gix::progress::Discard, &interrupt)
+        .context(|| format!("fetching {url}"))?;
+    drop(repo);
+    Ok(())
+}
+
 /// Git's rename limit before 2.33, as in the baseline container (git 2.20).
 const RENAME_LIMIT: usize = 400;
 /// Git looks for NUL bytes in this many leading bytes to call content binary.
@@ -60,6 +101,15 @@ const BINARY_PROBE: usize = 8000;
 /// Reads the repository at `path`. `reference` names the ref to analyze,
 /// `origin/HEAD`'s target when `None`.
 pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error> {
+    extract_with_progress(path, reference, &mut |_, _| {})
+}
+
+/// [`extract`], calling `progress(done, total)` after each commit read.
+pub fn extract_with_progress(
+    path: &Path,
+    reference: Option<&str>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<RawHistory, Error> {
     let shown = path.display().to_string();
     let mut repo = gix::open(path).context(|| format!("opening {shown}"))?;
     repo.object_cache_size_if_unset(64 * 1024 * 1024);
@@ -70,7 +120,7 @@ pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error
     }
     let wanted = match reference {
         Some(name) => name.to_owned(),
-        None => default_ref(&repo).ok_or_else(|| Error::NoDefaultRef(shown.clone()))?,
+        None => default_ref(&repo, &refs).ok_or_else(|| Error::NoDefaultRef(shown.clone()))?,
     };
     let reference = refs
         .iter()
@@ -103,9 +153,11 @@ pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error
         .map(|c| c.iter().copied().collect())
         .unwrap_or_default();
 
-    let mut commits = Vec::with_capacity(commit_refs.len());
+    let total = commit_refs.len();
+    let mut commits = Vec::with_capacity(total);
     for (id, refs) in commit_refs {
         commits.push(read_commit(&repo, id, refs, shallow.contains(&id))?);
+        progress(commits.len(), total);
     }
     // Gitana walks each ref oldest first.
     commits.sort_by(|a, b| (&a.1, &a.0.commit.sha).cmp(&(&b.1, &b.0.commit.sha)));
@@ -120,44 +172,55 @@ pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error
     })
 }
 
-/// Remote-tracking branches and tags with the commit each points to.
+/// Remote-tracking branches and tags with the commit each points to; local
+/// branches instead of remote-tracking ones when there are none (a
+/// repository that was never cloned).
 fn list_refs(repo: &Repository) -> Result<Vec<(String, ObjectId)>, Error> {
     let platform = repo.references().context(|| "listing refs".into())?;
-    let mut refs = Vec::new();
+    let (mut remote, mut local, mut tags) = (Vec::new(), Vec::new(), Vec::new());
     for reference in platform.all().context(|| "listing refs".into())? {
         let mut reference = reference.map_err(|e| Error::Git {
             context: "listing refs".into(),
             source: e,
         })?;
         let full = reference.name().as_bstr().to_str_lossy().into_owned();
-        let name = if let Some(branch) = full.strip_prefix("refs/remotes/") {
+        let (list, name) = if let Some(branch) = full.strip_prefix("refs/remotes/") {
             if branch.ends_with("/HEAD") {
                 continue;
             }
-            branch.to_owned()
+            (&mut remote, branch)
+        } else if let Some(branch) = full.strip_prefix("refs/heads/") {
+            (&mut local, branch)
         } else if let Some(tag) = full.strip_prefix("refs/tags/") {
-            tag.to_owned()
+            (&mut tags, tag)
         } else {
             continue;
         };
         // Tags of trees or blobs have no history.
         if let Ok(commit) = reference.peel_to_commit() {
-            refs.push((name, commit.id));
+            list.push((name.to_owned(), commit.id));
         }
     }
+    let mut refs = if remote.is_empty() { local } else { remote };
+    refs.extend(tags);
     Ok(refs)
 }
 
-/// `origin/HEAD`'s target, e.g. `origin/main`.
-fn default_ref(repo: &Repository) -> Option<String> {
-    let head = repo.find_reference("refs/remotes/origin/HEAD").ok()?;
-    let target = head
-        .target()
-        .try_name()?
-        .as_bstr()
-        .to_str_lossy()
-        .into_owned();
-    target.strip_prefix("refs/remotes/").map(str::to_owned)
+/// `origin/HEAD`'s target, e.g. `origin/main`; for a repository without
+/// remote-tracking branches, the branch `HEAD` is on.
+fn default_ref(repo: &Repository, refs: &[(String, ObjectId)]) -> Option<String> {
+    let short = |r: gix::Reference<'_>| -> Option<String> {
+        let name = r.target().try_name()?.as_bstr().to_str_lossy().into_owned();
+        let name = name
+            .strip_prefix("refs/remotes/")
+            .or_else(|| name.strip_prefix("refs/heads/"))?
+            .to_owned();
+        refs.iter().any(|(n, _)| *n == name).then_some(name)
+    };
+    repo.find_reference("refs/remotes/origin/HEAD")
+        .ok()
+        .and_then(short)
+        .or_else(|| repo.find_reference("HEAD").ok().and_then(short))
 }
 
 fn project_name(repo: &Repository) -> String {

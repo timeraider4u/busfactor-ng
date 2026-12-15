@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use indexmap::IndexMap;
 
+use crate::compat::GitanaUsers;
 use crate::history::{Change, ChangeKind, CommitId, History, HistoryBuilder, RawHistory, RefId};
 
 /// The project name in every Gitana export: the repository alias the old
@@ -25,8 +26,10 @@ struct GitanaFile {
 
 /// Applies Gitana's rules to a raw history.
 ///
-/// Paths are compared case-sensitively; Gitana's MySQL collation would
-/// merge paths that differ only in case.
+/// Files keep the order in which their paths first appear, oldest commit
+/// first; Gitana's order (MySQL ids from parallel imports per ref) is close
+/// to that. Paths are compared case-sensitively; Gitana's MySQL collation
+/// would merge paths that differ only in case.
 pub fn resolve(raw: &RawHistory) -> History {
     let mut files: IndexMap<&str, GitanaFile> = IndexMap::new();
     let mut renamed_away: HashSet<usize> = HashSet::new();
@@ -83,6 +86,18 @@ pub fn resolve(raw: &RawHistory) -> History {
     }
     builder.mailmap(raw.mailmap.clone());
 
+    // Commits whose author or committer got a NULL user id: the exporter
+    // fails on the first file that has one, and writes no further files.
+    let mut users = GitanaUsers::default();
+    let null_user: Vec<bool> = raw
+        .commits
+        .iter()
+        .map(|c| {
+            let author = users.lookup(&c.commit.author).is_none();
+            users.lookup(&c.commit.committer).is_none() || author
+        })
+        .collect();
+
     let in_ref = |ci: usize| raw.commits[ci].refs.contains(&raw.reference);
     for (fid, (path, file)) in files.iter().enumerate() {
         if renamed_away.contains(&fid)
@@ -91,8 +106,15 @@ pub fn resolve(raw: &RawHistory) -> History {
         {
             continue;
         }
+        let chain = rename_chain(&files, fid, &in_ref);
+        if chain
+            .iter()
+            .any(|&id| files[id].mods.iter().any(|&(ci, _)| null_user[ci]))
+        {
+            break;
+        }
         let mut changes = Vec::new();
-        for id in rename_chain(&files, fid, &in_ref) {
+        for id in chain {
             for &(ci, _) in &files[id].mods {
                 let refs: Vec<RefId> = raw.commits[ci]
                     .refs

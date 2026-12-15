@@ -49,30 +49,54 @@ impl Compat {
 
     /// The resolved author and committer of every commit, in `commits` order.
     ///
-    /// Gitana looks users up by email, or by name when the email is empty,
-    /// in a MySQL table with case-insensitive collation, and keeps the
-    /// identity it stored first; commits are visited in the given order,
-    /// author before committer.
+    /// With `first_name_per_email`, [`GitanaUsers`] decides; an identity
+    /// Gitana could not store counts as recorded.
     pub fn identities<'a>(&self, commits: &'a [Commit]) -> Vec<[&'a Identity; 2]> {
         if !self.first_name_per_email {
             return commits.iter().map(|c| [&c.author, &c.committer]).collect();
         }
-        let mut first: HashMap<String, &Identity> = HashMap::new();
-        let mut resolve = |who: &'a Identity| -> &'a Identity {
-            let key = if who.email.is_empty() {
-                format!("name:{}", who.name.to_lowercase())
-            } else {
-                format!("email:{}", who.email.to_lowercase())
-            };
-            first.entry(key).or_insert(who)
-        };
+        let mut users = GitanaUsers::default();
         commits
             .iter()
             .map(|c| {
-                let author = resolve(&c.author);
-                [author, resolve(&c.committer)]
+                let author = users.lookup(&c.author).unwrap_or(&c.author);
+                [author, users.lookup(&c.committer).unwrap_or(&c.committer)]
             })
             .collect()
+    }
+}
+
+/// Gitana's user table: `get_user_id` looks a person up by email, or by
+/// name when the email is empty, with MySQL's case-insensitive collation,
+/// and inserts them when not found.
+///
+/// Inserting someone without an email stores the row but returns no id (it
+/// is read back by the empty email), so that first commit gets a NULL user;
+/// later lookups find the row by name.
+#[derive(Debug, Default)]
+pub struct GitanaUsers<'a> {
+    by_email: HashMap<String, &'a Identity>,
+    by_name: HashMap<String, &'a Identity>,
+}
+
+impl<'a> GitanaUsers<'a> {
+    /// The stored identity for `who`, or `None` where Gitana's id is NULL.
+    pub fn lookup(&mut self, who: &'a Identity) -> Option<&'a Identity> {
+        let name = who.name.to_lowercase();
+        if who.email.is_empty() {
+            if let Some(&known) = self.by_name.get(&name) {
+                return Some(known);
+            }
+            self.by_name.insert(name, who);
+            return None;
+        }
+        let email = who.email.to_lowercase();
+        if let Some(&known) = self.by_email.get(&email) {
+            return Some(known);
+        }
+        self.by_email.insert(email, who);
+        self.by_name.entry(name).or_insert(who);
+        Some(who)
     }
 }
 
@@ -106,6 +130,7 @@ mod tests {
             commit(("Ann", "ann@x.org"), ("GitHub", "noreply@github.com")),
             commit(("ann", "ANN@x.org"), ("Bob", "noreply@github.com")),
             commit(("Cy", ""), ("cy", "")),
+            commit(("Bob", ""), ("Dee", "dee@x.org")),
         ];
         let names = |compat: Compat| -> Vec<[String; 2]> {
             compat
@@ -116,12 +141,25 @@ mod tests {
         };
         assert_eq!(
             names(Compat::LEGACY),
-            [["Ann", "GitHub"], ["Ann", "GitHub"], ["Cy", "Cy"]]
+            [
+                ["Ann", "GitHub"],
+                ["Ann", "GitHub"],
+                // Cy's first lookup stores a row but yields no id.
+                ["Cy", "Cy"],
+                // Bob was never stored (GitHub's email matched), so he has
+                // no id either and counts as recorded.
+                ["Bob", "Dee"],
+            ]
         );
         let raw = Compat {
             first_name_per_email: false,
             ..Compat::LEGACY
         };
         assert_eq!(names(raw)[1], ["ann", "Bob"]);
+
+        let mut users = GitanaUsers::default();
+        let cy = &commits[2].author;
+        assert!(users.lookup(cy).is_none());
+        assert_eq!(users.lookup(&commits[2].committer), Some(cy));
     }
 }

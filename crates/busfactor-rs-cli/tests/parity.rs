@@ -1,15 +1,16 @@
 //! Validation steps 1 and 2 of the migration plan.
 //!
 //! Step 1: `compute --legacy-json` must reproduce the old tool's JSON files
-//! from Gitana's `repo_data.json`. Step 2: `export` must produce, from the
-//! same repository, the same files with the same change lists as Gitana's
-//! `repo_data.json`, and computing from it must again give the old files.
+//! from Gitana's `repo_data.json`. Step 2: `export` must produce, from a
+//! clone made as the old setup made it, the same files with the same change
+//! lists as Gitana's `repo_data.json`. End to end (M3): `analyze` on that
+//! clone must give the old files.
 //!
 //! Python 2 dict order and MySQL made the order of ties and of files
 //! arbitrary, so those are compared as sets. Numbers must be equal exactly.
 //!
 //! `fixtures/busfactor` is committed and always checked. The baseline runs
-//! live in the git-ignored `old-busfactor-podman/output/`, their
+//! live in the git-ignored `old-busfactor-podman/output/`, mirrors of their
 //! repositories in `old-busfactor-podman/repos/` (made by
 //! `scripts/baseline-repos.sh`); each is checked when present.
 
@@ -33,9 +34,11 @@ struct Baseline {
     run: &'static str,
     /// The metric of the run; all used X = 1/D and Y = 0.5.
     metric: &'static str,
-    /// Directory under `old-busfactor-podman/repos/`.
+    /// Mirror `<repo>.git` under `old-busfactor-podman/repos/`.
     repo: &'static str,
     reference: &'static str,
+    /// The run's clone depth.
+    depth: Option<u32>,
 }
 
 const fn baseline(
@@ -44,13 +47,25 @@ const fn baseline(
     repo: &'static str,
     reference: &'static str,
 ) -> Baseline {
+    let depth = match repo.as_bytes() {
+        b"busfactor" => None,
+        _ => Some(500),
+    };
     Baseline {
         run,
         metric,
         repo,
         reference,
+        depth,
     }
 }
+
+/// Runs whose result from git is known to differ from the baseline.
+const KNOWN_DIFFERENCES: [(&str, &str); 1] = [(
+    "django",
+    "Gitana's export aborted at a commit without author email; which files \
+     it wrote before that depended on its parallel import order",
+)];
 
 const BASELINES: [Baseline; 7] = [
     baseline("busfactor", "last-change", "busfactor", "origin/master"),
@@ -279,17 +294,34 @@ fn local_baseline_runs() {
     }
 }
 
-/// Step 2, and step 1 again on the extracted history.
+/// The `file://` URL of a baseline mirror and the clone options of its run.
+fn source_args(b: &Baseline, mirror: &Path) -> Vec<String> {
+    let mut args = vec![
+        format!("file://{}", mirror.canonicalize().unwrap().display()),
+        "--ref".into(),
+        b.reference.into(),
+    ];
+    if let Some(depth) = b.depth {
+        args.extend(["--depth".into(), depth.to_string()]);
+    }
+    args
+}
+
+/// Step 2, and `analyze` end to end.
 #[test]
 fn local_baseline_runs_from_git() {
     let root = workspace().join("old-busfactor-podman");
-    // One export per repository and ref, shared by its runs.
+    // One export per repository, shared by its runs.
     let mut exported: BTreeMap<&str, PathBuf> = BTreeMap::new();
     for b in BASELINES {
         let expected = root.join("output").join(b.run);
-        let repo = root.join("repos").join(b.repo);
-        if !expected.join("repo_data.json").is_file() || !repo.is_dir() {
-            eprintln!("skipped {} from git: baseline or repository missing", b.run);
+        let mirror = root.join("repos").join(format!("{}.git", b.repo));
+        if !expected.join("repo_data.json").is_file() || !mirror.is_dir() {
+            eprintln!("skipped {} from git: baseline or mirror missing", b.run);
+            continue;
+        }
+        if let Some((_, why)) = KNOWN_DIFFERENCES.iter().find(|(run, _)| *run == b.run) {
+            eprintln!("skipped {} from git: {why}", b.run);
             continue;
         }
         let json = exported.entry(b.repo).or_insert_with(|| {
@@ -298,9 +330,11 @@ fn local_baseline_runs_from_git() {
             let json = out.join("repo_data.json");
             Command::cargo_bin("busfactor-rs")
                 .unwrap()
-                .args(["export", "--ref", b.reference, "--legacy-json"])
+                .arg("--quiet")
+                .arg("export")
+                .args(source_args(&b, &mirror))
+                .arg("--legacy-json")
                 .arg(&json)
-                .arg(&repo)
                 .assert()
                 .success();
             json
@@ -318,6 +352,17 @@ fn local_baseline_runs_from_git() {
         for (path, changes) in &old {
             assert_eq!(changes, &new[path], "{}: changes of {path}", b.run);
         }
-        check(&format!("{}-from-git", b.run), b.metric, json, &expected);
+
+        let out = tempdir(&format!("{}-analyze", b.run));
+        Command::cargo_bin("busfactor-rs")
+            .unwrap()
+            .args(["--quiet", "analyze", "--metric", b.metric])
+            .args(source_args(&b, &mirror))
+            .arg("--output")
+            .arg(&out)
+            .assert()
+            .success();
+        assert_same(b.run, &expected, &out);
+        std::fs::remove_dir_all(&out).unwrap();
     }
 }

@@ -63,6 +63,7 @@ Findings that affect the rewrite:
 - **Changes are duplicated once per reference.** The export joins each change with every branch and tag that contains its commit. In `output/pytest`, 54,199 of 56,705 file changes are duplicates (about 22×). "Multiple changes" is inflated by this; "last change" is not; the two distinct metrics are mostly unaffected because duplicates sit next to each other.
 - **Shallow clones shrink the file set.** At depth 500, django exports 135 files, all touched within those 500 commits. Files untouched since the shallow boundary are missing.
 - **Gitana's import skips or reclassifies changes.** Merges record none. A rename records only the rename, not edits made with it. A change that only removes lines counts as a deletion, and a file whose latest such deletion is newer than its other changes is left out; so is every file ever renamed away. Paths git quotes (non-ASCII) get no changes. A commit at a shallow boundary is diffed against its parent when another ref brought that in.
+- **The django baseline is a truncated export.** Commit `9ad5d0a` has no author email; Gitana stores such an author without returning an id, and its exporter fails on the first file whose history holds that commit, without writing any later file. 135 of 870 files made it. Which ones depended on Gitana's parallel import order, so a rewrite can reproduce the abort but not exactly where it fell: ours writes 139 files, the 135 with identical numbers plus 4 more.
 - **The branch panel never loads.** The viewer requests `data/references.json`; the metric writes `.references.json`.
 - **Identity is one person per email.** Gitana stores users by email (by name when the email is empty), compared case-insensitively by MySQL, and keeps the name it saw first; a git-only import does no other alias matching. Committers are added to the user list too, which is why "GitHub" shows up with 0% knowledge.
 - **The project name is always `target_repo`**, the alias passed to Gitana.
@@ -211,13 +212,14 @@ Each phase ends with something runnable; the old podman setup stays untouched as
     - [x] All branches and tags in the clone, with the refs of each change
     - [x] Raw identities and .mailmap text (D19)
     - [x] Confirm that Gitana's alias matching needs only names and emails
-- [ ] **M3 End-to-end CLI**
+- [x] **M3 End-to-end CLI**
 
     Done when `analyze <url or path>` gives the baseline numbers for busfactor, pytest and django.
 
-    - [ ] Clone with `--depth`
-    - [ ] `.env` configuration
-    - [ ] Progress output
+    - [x] Clone with `--depth`
+    - [x] `.env` configuration
+    - [x] Progress output
+    - [x] django's truncated baseline accepted as an explained difference: its 135 files match exactly (see findings)
 - [ ] **M4 HTML report**
 
     Done when every number in the report matches the JSON output. Release v1.0.
