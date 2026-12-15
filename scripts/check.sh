@@ -6,8 +6,11 @@
 # old-busfactor-podman/ and skip those that are missing; the skips are
 # reported at the end. BUSFACTOR_REQUIRE_BASELINES=1 makes them fail instead.
 #
-# The last step runs the wasm build in headless Firefox and compares it with
-# native results on this repository's own history. It is skipped, and
+# The wasm package is built first, so that busfactor-rs embeds the current
+# one for `serve`. The last steps run it in headless Firefox and compare with
+# native results: the bare core on this repository's own history, then the
+# page of `serve` on pytest at depth 500 (this repository when the pytest
+# mirror of scripts/baseline-repos.sh is missing). They are skipped, and
 # reported, when wasm-bindgen-cli or Firefox is missing.
 set -euo pipefail
 
@@ -19,6 +22,15 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "fmt"
 cargo fmt --all --check
+step "wasm package"
+wasm_skipped=""
+status=0
+scripts/build-wasm.sh || status=$?
+if [[ $status -eq 2 ]]; then
+  wasm_skipped="wasm-bindgen-cli missing, see the message above"
+elif [[ $status -ne 0 ]]; then
+  exit $status
+fi
 step "clippy"
 cargo clippy --workspace --all-targets --locked
 step "test"
@@ -29,24 +41,27 @@ step "wasm32 build of busfactor-rs-core"
 cargo build -p busfactor-rs-core --target wasm32-unknown-unknown --locked
 
 step "wasm in Firefox gives the native numbers"
-wasm_skipped=""
 target="${CARGO_TARGET_DIR:-target}"
-if ! command -v "${BUSFACTOR_FIREFOX:-firefox}" >/dev/null; then
+if [[ -z "$wasm_skipped" ]] && ! command -v "${BUSFACTOR_FIREFOX:-firefox}" >/dev/null; then
   wasm_skipped="Firefox not found (BUSFACTOR_FIREFOX names another binary)"
-else
-  status=0
-  scripts/build-wasm.sh || status=$?
-  if [[ $status -eq 2 ]]; then
-    wasm_skipped="wasm-bindgen-cli missing, see the message above"
-  elif [[ $status -ne 0 ]]; then
-    exit $status
-  else
-    mkdir -p "$target/tmp"
+fi
+if [[ -z "$wasm_skipped" ]]; then
+  mkdir -p "$target/tmp"
+  cargo run -q -p busfactor-rs-cli --locked -- --quiet export \
+    --history "$target/tmp/check-history.json.gz" .
+  cargo run -q -p busfactor-rs-wasm --example browser-check --locked -- \
+    "$target/wasm/pkg" "$target/tmp/check-history.json.gz"
+
+  step "the page of serve shows the native numbers"
+  serve_history="$target/tmp/check-history.json.gz"
+  pytest=old-busfactor-podman/repos/pytest.git
+  if [[ -d "$pytest" ]]; then
+    serve_history="$target/tmp/check-serve-history.json.gz"
     cargo run -q -p busfactor-rs-cli --locked -- --quiet export \
-      --history "$target/tmp/check-history.json.gz" .
-    cargo run -q -p busfactor-rs-wasm --example browser-check --locked -- \
-      "$target/wasm/pkg" "$target/tmp/check-history.json.gz"
+      --history "$serve_history" --ref origin/9.2.x --depth 500 \
+      "file://$(realpath "$pytest")"
   fi
+  scripts/serve-check.sh "$serve_history"
 fi
 
 # shellcheck disable=SC2086 # the glob is meant to expand
@@ -61,7 +76,7 @@ if [[ -n "$skipped" ]]; then
   printf 'Only the committed fixture was compared for these.\n'
 fi
 if [[ -n "$wasm_skipped" ]]; then
-  printf '\nwasm in Firefox skipped: %s\n' "$wasm_skipped"
+  printf '\nwasm and serve in Firefox skipped: %s\n' "$wasm_skipped"
 fi
 if [[ -z "$skipped" && -z "$wasm_skipped" ]]; then
   printf '\nAll checks passed.\n'

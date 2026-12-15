@@ -11,7 +11,8 @@ factor).
 Unlike the old tool it needs no Python 2.7 GUI, no Gitana and no MySQL: it
 reads the git history directly with gitoxide, from a local path or a clone of a
 URL, and writes the old tool's JSON files plus one self-contained
-`report.html`. By default its numbers match the old tool's exactly;
+`report.html`. `serve` opens the same report in the browser, where the
+bus factor is recomputed live as the mode, the metric, X or Y change. By default its numbers match the old tool's exactly;
 `--mode fixed` corrects the old tool's quirks and analyzes one ref instead
 (see [fixed mode](./docs/fixed-mode.md)).
 
@@ -21,12 +22,15 @@ The rewrite follows the [migration plan](./docs/migration-plan.md).
 Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
 toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
 ```bash
-cargo build --release          # binary: target/release/busfactor-rs
-./scripts/check.sh             # fmt, clippy, tests, wasm32 build, wasm in Firefox
 ./scripts/build-wasm.sh        # browser module: target/wasm/pkg/
+cargo build --release          # binary: target/release/busfactor-rs
+./scripts/check.sh             # fmt, clippy, tests, wasm32 build, wasm and serve in Firefox
 ```
 
-The browser module needs `wasm-bindgen-cli` at the version of the
+`busfactor-rs` embeds the browser module that `build-wasm.sh` left in
+`target/wasm/pkg/` (or in `BUSFACTOR_WASM_PKG`) for `serve`; built without
+it, everything else works and `serve`'s page says what to do. The browser
+module needs `wasm-bindgen-cli` at the version of the
 `wasm-bindgen` crate in `Cargo.lock`; `build-wasm.sh` prints the
 `cargo install` command when it is missing.
 
@@ -35,14 +39,17 @@ The parity tests also compare against the git-ignored baselines in
 `old-busfactor-podman/` (`output/` and `repos/`, the latter made by
 `scripts/baseline-repos.sh`). Missing ones are skipped and listed at the end of
 `check.sh`; `BUSFACTOR_REQUIRE_BASELINES=1 ./scripts/check.sh` fails on them
-instead. The last step runs the browser module in headless Firefox and compares
-every output file with the native result for this repository's history; it is
-skipped, and listed, without `wasm-bindgen-cli` or Firefox. For other
-repositories:
+instead. The last two steps use headless Firefox: the browser module must give
+every output file byte for byte as natively, for this repository's history;
+and the page of `serve`, stepping through all modes and metrics with its own
+controls, must show the native bus factor and file count, for pytest at
+depth 500 (this repository without the pytest mirror). Both are skipped, and
+listed, without `wasm-bindgen-cli` or Firefox. For other repositories:
 ```bash
 busfactor-rs export --history django.json.gz path/to/django.git
 cargo run --release -p busfactor-rs-wasm --example browser-check -- \
     target/wasm/pkg django.json.gz
+./scripts/serve-check.sh django.json.gz
 ```
 
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
@@ -61,7 +68,16 @@ busfactor-rs analyze -o out/ --depth 500 --ref origin/9.2.x \
 busfactor-rs --mode fixed analyze -o out/ path/to/repo
 # Open the result
 xdg-open out/report.html
+# Or explore it live in the browser: change mode, metric, X and Y
+busfactor-rs serve path/to/repo
+busfactor-rs serve --history django.json.gz
 ```
+
+`serve` listens on `127.0.0.1` only, under a plain URL without a token. It
+answers only requests whose `Host` is `127.0.0.1` or `localhost` at its
+port (against DNS rebinding), and refuses requests that could change
+something unless they come from its own page's origin. Other users of the
+same machine can still open the page.
 
 ### Commands
 | Command | Reads | Writes |
@@ -72,6 +88,7 @@ xdg-open out/report.html
 | `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
 | `export <URL_OR_PATH> --history FILE` | a git repository | its history file: every branch and tag, so it serves both modes; gzip-compressed JSON |
 | `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
+| `serve <URL_OR_PATH>` or `serve --history FILE` | a git repository (every branch and tag) or a history file | nothing: serves a page on `http://127.0.0.1:8730/` that recomputes the bus factor in the browser; Ctrl+C stops it |
 | `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
 
 The JSON files keep the old tool's names and format: `files.json`,
@@ -81,7 +98,7 @@ The JSON files keep the old tool's names and format: `files.json`,
 ### Options
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--mode legacy\|fixed` | `BUSFACTOR_MODE` | `legacy` | `legacy` gives the old tool's numbers exactly; `fixed` corrects its quirks and reads one ref ([fixed mode](./docs/fixed-mode.md)) |
+| `--mode legacy\|fixed` | `BUSFACTOR_MODE` | `legacy` | `legacy` gives the old tool's numbers exactly; `fixed` corrects its quirks and reads one ref ([fixed mode](./docs/fixed-mode.md)). For `serve`, like `--metric`, `-x` and `-y`: the page's initial setting |
 | `--metric M` | `BUSFACTOR_METRIC` | `last-change` | How changes turn into knowledge: `last-change`, `multiple-changes`, `distinct-changes` or `weighted-distinct-changes` |
 | `-x, --primary X` | `BUSFACTOR_X` | 1/D | Share (0–1) an author needs to be a primary expert; D is the number of authors of the file, directory or extension |
 | `-y, --secondary Y` | `BUSFACTOR_Y` | `0.5` | Share (0–1) of the primary experts' mean an author needs to be in the bus factor |
@@ -90,8 +107,10 @@ The JSON files keep the old tool's names and format: `files.json`,
 | `--ref REF` | `BUSFACTOR_REF` | legacy: `origin/HEAD`'s target; fixed: `HEAD` | Ref to analyze. Legacy takes a remote-tracking branch (`origin/main`) or a tag, and reads all branches and tags as the old tool did. Fixed takes any revision. Cloning with `--ref origin/<branch>` fetches only that branch |
 | `--depth N` | `BUSFACTOR_DEPTH` | full history | Clone only N commits per ref (URLs only) |
 | `--clone-dir DIR` | `BUSFACTOR_CLONE_DIR` | a temporary directory | Keep the clone in this new directory |
-| `--history FILE` | `BUSFACTOR_HISTORY` | – | `compute`: the history file to read (gzip or plain JSON); `export`: the file to write |
+| `--history FILE` | `BUSFACTOR_HISTORY` | – | `compute` and `serve`: the history file to read (gzip or plain JSON); `export`: the file to write |
 | `--legacy-json FILE` | `BUSFACTOR_LEGACY_JSON` | – | `compute`: Gitana's file to read; `export`: the file to write |
+| `--port PORT` | `BUSFACTOR_PORT` | `8730` | `serve`: port on `127.0.0.1`; `0` picks a free one |
+| `--no-open` | `BUSFACTOR_NO_OPEN` | off | `serve`: do not open the page in the default browser |
 | `--examples N` | – | `3` | `evaluate`: changed results listed per step and level |
 | `--env-file FILE` | `BUSFACTOR_ENV_FILE` | `./.env` if present | Read settings from this file |
 | `-q, --quiet` | – | off | Print only errors (no progress) |

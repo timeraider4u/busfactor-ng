@@ -13,7 +13,18 @@
 <header>
   <div class="intro">
     <h1>Bus factor of <span id="project">{{ project }}</span></h1>
+{% if live %}
+    <form id="controls" class="controls" autocomplete="off">
+      <label>Mode <select id="mode"></select></label>
+      <label>Metric <select id="metric"></select></label>
+      <label>X <input id="x" type="number" min="0" max="1" step="0.05" placeholder="1/D" title="Empty: 1/D, with D the number of authors"></label>
+      <label>Y <input id="y" type="number" min="0" max="1" step="0.05" required></label>
+      <label class="file">History file <input id="history-file" type="file" accept=".gz,.json"></label>
+    </form>
+    <p id="status" class="status" aria-live="polite">Loading…</p>
+{% else %}
     <p id="settings" class="settings"></p>
+{% endif %}
     <div id="summary" class="summary"></div>
   </div>
   <div class="factor-box">
@@ -24,7 +35,7 @@
   </div>
 </header>
 <p id="hit-status" class="hit-status" aria-live="polite"></p>
-<noscript><p>This report needs JavaScript to draw its charts.</p></noscript>
+<noscript><p>This {{ "page" if live else "report" }} needs JavaScript to draw its charts.</p></noscript>
 <main>
   <section class="wide">
     <h2>Users</h2>
@@ -44,8 +55,12 @@
 </main>
 <footer>Written by busfactor-rs {{ version }}.</footer>
 <script type="application/json" id="busfactor-data">{{ data }}</script>
+{% if live %}
+<script type="module" src="js/serve.js"></script>
+{% else %}
 <script type="module">
 {{ script }}
 </script>
+{% endif %}
 </body>
 </html>

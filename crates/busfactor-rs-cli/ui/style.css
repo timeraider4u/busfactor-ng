@@ -192,3 +192,28 @@ footer { margin-top: 32px; color: var(--muted); font-size: 0.85rem; }
   main { grid-template-columns: minmax(0, 1fr); }
   aside { position: static; }
 }
+
+/* serve: the controls that replace the settings line */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin: 4px 0 6px;
+  color: var(--muted);
+}
+.controls label { display: inline-flex; gap: 6px; align-items: center; }
+.controls select,
+.controls input {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+.controls input[type="number"] { width: 5.5em; }
+.controls input:invalid { border-color: var(--bf1); }
+.controls .file input { max-width: 14em; border: none; padding: 0; background: none; }
+.status { color: var(--muted); min-height: 1.5em; margin: 0 0 12px; }
+.status.error { color: var(--bf1); }

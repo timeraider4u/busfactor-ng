@@ -47,23 +47,47 @@ function related(model, selection) {
   return out;
 }
 
+/** Identifies an element across recomputations. */
+function itemKey(item) {
+  return [item.type, item.ref, item.name, item.dirs && item.dirs[0]].join("\0");
+}
+
 /**
  * Renders the model into the page's placeholders (see report.html) and
  * handles selection and bus hitting: removing users and seeing which
  * elements lose their bus factor.
+ *
+ * Returns `update(model)`, which shows another result of the same history
+ * and keeps the removed users and the selection where they still exist.
  */
-export function mount(page, model) {
+export function mount(page, initial) {
   const $ = (id) => page.getElementById(id);
   const removed = new Set();
+  let model = null;
   let selection = null;
   let hitting = false;
 
-  $("project").textContent = model.project;
-  $("settings").innerHTML = renderSettings(model);
-  $("summary").innerHTML = renderSummary(model);
-  $("legend").innerHTML = renderLegend(model.files.some((f) => f.bus_factor.length === 0));
-  for (const k of KINDS) {
-    $(k.key + "-count").textContent = model[k.key] ? model[k.key].length : "–";
+  function update(next) {
+    model = next;
+    const names = new Set(model.users.map((u) => u.name));
+    for (const name of removed) if (!names.has(name)) removed.delete(name);
+    if (selection?.user) {
+      const user = model.users.find((u) => u.name === selection.user.name);
+      selection = user ? { user } : null;
+    } else if (selection) {
+      const key = itemKey(selection.item);
+      const i = (model[selection.kind] || []).findIndex((item) => itemKey(item) === key);
+      selection = i < 0 ? null : { kind: selection.kind, i, item: model[selection.kind][i] };
+    }
+
+    $("project").textContent = model.project;
+    if ($("settings")) $("settings").innerHTML = renderSettings(model);
+    $("summary").innerHTML = renderSummary(model);
+    $("legend").innerHTML = renderLegend(model.files.some((f) => f.bus_factor.length === 0));
+    for (const k of KINDS) {
+      $(k.key + "-count").textContent = model[k.key] ? model[k.key].length : "–";
+    }
+    render();
   }
 
   function render() {
@@ -151,5 +175,6 @@ export function mount(page, model) {
     render();
   });
 
-  render();
+  update(initial);
+  return update;
 }

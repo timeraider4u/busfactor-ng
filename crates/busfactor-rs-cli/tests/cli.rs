@@ -268,3 +268,84 @@ fn compute_from_a_history_file_equals_analyze_in_both_modes() {
     assert!(user_names(&root.join("compute-legacy")).contains(&"bob".to_owned()));
     assert!(!user_names(&root.join("compute-fixed")).contains(&"bob".to_owned()));
 }
+
+/// Sends one HTTP/1.1 request and returns the status line, headers and body.
+fn http(port: u16, request: &str) -> (String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(response[..split].to_vec()).unwrap();
+    (head, response[split + 4..].to_vec())
+}
+
+#[test]
+fn serve_answers_only_to_its_own_host_and_origin() {
+    use std::io::BufRead;
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let history = root.join("history.json.gz");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    Command::cargo_bin("busfactor-rs")
+        .unwrap()
+        .env_remove("BUSFACTOR_ENV_FILE")
+        .args(["--quiet", "export", "--history"])
+        .args([&history, &workspace])
+        .assert()
+        .success();
+
+    let mut server = std::process::Command::new(assert_cmd::cargo::cargo_bin("busfactor-rs"))
+        .env_remove("BUSFACTOR_ENV_FILE")
+        .args(["--quiet", "serve", "--no-open", "--port", "0", "--history"])
+        .arg(&history)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line
+        .trim_end()
+        .strip_prefix("Serving at http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .unwrap_or_else(|| panic!("unexpected first line: {line}"))
+        .parse()
+        .unwrap();
+
+    let get = |path: &str, host: &str| {
+        http(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let own = format!("localhost:{port}");
+    let (head, body) = get("/", &own);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.contains("content-security-policy: default-src 'none'"),
+        "{head}"
+    );
+    assert!(String::from_utf8(body).unwrap().contains("js/serve.js"));
+    let (head, body) = get("/history", &format!("127.0.0.1:{port}"));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, std::fs::read(&history).unwrap());
+    // DNS rebinding: another name that resolves to 127.0.0.1.
+    let (head, _) = get("/history", &format!("rebind.example:{port}"));
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    // Another site posting to the server.
+    let (head, _) = http(
+        port,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {own}\r\nOrigin: http://evil.example\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}

@@ -22,6 +22,7 @@ use tracing::{info, warn};
 
 mod evaluate;
 mod report;
+mod serve;
 
 /// Bus factor analysis of git repositories.
 #[derive(Debug, Parser)]
@@ -36,7 +37,8 @@ struct Cli {
     quiet: bool,
     /// legacy: the old tool's numbers exactly. fixed: its quirks corrected
     /// and only one ref analyzed (see docs/fixed-mode.md). Used by analyze,
-    /// compute and export --legacy-json; a history file holds both.
+    /// compute and export --legacy-json, and as the initial mode of serve; a
+    /// history file holds both.
     #[arg(long, global = true, value_enum, default_value_t = Mode::Legacy, env = "BUSFACTOR_MODE")]
     mode: Mode,
     #[command(subcommand)]
@@ -58,6 +60,9 @@ enum Command {
     /// the browser read, or as Gitana's repo_data.json, for checking against
     /// the old tool.
     Export(ExportArgs),
+    /// Open a page on 127.0.0.1 that recomputes the bus factor in the browser
+    /// whenever the mode, the metric, X or Y change.
+    Serve(ServeArgs),
     /// Go from legacy to fixed mode one correction at a time and print, as
     /// Markdown, how many results each correction changes. Ignores --mode.
     Evaluate(EvaluateArgs),
@@ -72,6 +77,35 @@ struct EvaluateArgs {
     /// List up to this many changed results per step and level.
     #[arg(long, value_name = "N", default_value_t = 3)]
     examples: usize,
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    #[command(flatten)]
+    source: Option<SourceArgs>,
+    /// Serve this history file of `export --history` instead of reading a
+    /// repository.
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "BUSFACTOR_HISTORY",
+        conflicts_with = "source"
+    )]
+    history: Option<PathBuf>,
+    /// The page's initial metric, X and Y; --mode sets its initial mode.
+    #[command(flatten)]
+    metric: MetricArgs,
+    /// Port on 127.0.0.1; 0 picks a free one.
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 8730,
+        env = "BUSFACTOR_PORT"
+    )]
+    port: u16,
+    /// Do not open the page in the default browser.
+    #[arg(long, env = "BUSFACTOR_NO_OPEN")]
+    no_open: bool,
 }
 
 #[derive(Debug, Args)]
@@ -253,6 +287,7 @@ fn main() -> Result<()> {
         Command::Export(args) => export(args, mode, &ui),
         Command::Report(args) => write_report(args),
         Command::Evaluate(args) => run_evaluation(args, &ui),
+        Command::Serve(args) => run_server(args, mode, &ui),
     }
 }
 
@@ -531,15 +566,52 @@ fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
     Ok(())
 }
 
+fn run_server(args: ServeArgs, mode: Mode, ui: &Ui) -> Result<()> {
+    let (project, history) = match (&args.history, &args.source) {
+        (Some(path), _) => {
+            let history = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            // Read once here, so that a broken file fails now, not in the page.
+            (read_history_file(path)?.project, history)
+        }
+        (None, Some(source)) => {
+            let raw = read_all_refs(source, ui)?;
+            (raw.project.clone(), gzip_history(&raw)?)
+        }
+        (None, None) => bail!("give a repository URL or path, or --history FILE"),
+    };
+    if !serve::HAS_WASM {
+        warn!(
+            "Warning: this binary was built without its WebAssembly package, so the page \
+             cannot compute. Run scripts/build-wasm.sh, then build busfactor-rs again."
+        );
+    }
+    let data = serde_json::json!({
+        "settings": report::settings(Some(&args.metric.params(mode))),
+        "modes": compat::Mode::ALL.map(compat::Mode::name),
+        "metrics": Strategy::ALL.map(Strategy::name),
+        "wasm": serve::HAS_WASM,
+    });
+    let page = report::render_live(&project, &data)?;
+    serve::run(serve::Site { page, history }, args.port, !args.no_open)
+}
+
+/// Every branch and tag, so that one history serves both modes.
+fn read_all_refs(source: &SourceArgs, ui: &Ui) -> Result<RawHistory> {
+    let repo = open_source(source, true, ui)?;
+    read_history(&repo.path, source.reference.as_deref(), Refs::All, ui)
+}
+
+/// A history file's bytes: gzip-compressed JSON.
+fn gzip_history(raw: &RawHistory) -> Result<Vec<u8>> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(raw.to_file_json().as_bytes())?;
+    Ok(gz.finish()?)
+}
+
 fn export(args: ExportArgs, mode: Mode, ui: &Ui) -> Result<()> {
     if let Some(path) = &args.output.history {
-        // Every ref and tag, so that the file serves both modes.
-        let repo = open_source(&args.source, true, ui)?;
-        let raw = read_history(&repo.path, args.source.reference.as_deref(), Refs::All, ui)?;
-        let file = fs::File::create(path).with_context(|| format!("writing {}", path.display()))?;
-        let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        gz.write_all(raw.to_file_json().as_bytes())
-            .and_then(|()| gz.finish().map(drop))
+        let raw = read_all_refs(&args.source, ui)?;
+        fs::write(path, gzip_history(&raw)?)
             .with_context(|| format!("writing {}", path.display()))?;
         info!(
             "Wrote {} commits on {} refs to {}",

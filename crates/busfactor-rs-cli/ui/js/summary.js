@@ -1,11 +1,16 @@
 import { esc, inBusFactor, label, listing, percent } from "./model.js";
 
-const METRICS = {
+/** Display names of the metrics, keyed by the old tool's names. */
+export const METRICS = {
   last_change: "last change",
   multiple_changes: "multiple changes",
   distinct_changes: "distinct changes",
   weighted_distinct_changes: "weighted distinct changes",
 };
+
+export function metricName(metric) {
+  return METRICS[metric] || metric;
+}
 
 /** The settings line: mode, metric, X and Y, when the report knows them. */
 export function renderSettings(model) {
@@ -14,7 +19,7 @@ export function renderSettings(model) {
   const x = s.x === null ? "1/D" : String(s.x);
   return (
     `Mode: <strong>${esc(s.mode)}</strong> · ` +
-    `Metric: <strong>${esc(METRICS[s.metric] || s.metric)}</strong> · ` +
+    `Metric: <strong>${esc(metricName(s.metric))}</strong> · ` +
     `X = <strong>${esc(x)}</strong> · Y = <strong>${esc(String(s.y))}</strong>`
   );
 }

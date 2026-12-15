@@ -7,6 +7,9 @@
 //! `export ` prefixes removed, which needs every module to follow two rules,
 //! checked by the tests below: imports are single lines naming earlier
 //! modules, and only declarations are exported.
+//!
+//! `serve` renders the same template as a live page, which loads the modules
+//! as files instead (see `serve.rs`).
 
 use anyhow::{Context, Result};
 use busfactor_rs_core::compat::Compat;
@@ -19,7 +22,7 @@ const STYLE: &str = include_str!("../ui/style.css");
 
 /// The view modules, each after the modules it imports; `main.js` is the
 /// entry.
-const MODULES: [(&str, &str); 7] = [
+pub const MODULES: [(&str, &str); 7] = [
     ("model.js", include_str!("../ui/js/model.js")),
     ("summary.js", include_str!("../ui/js/summary.js")),
     ("users.js", include_str!("../ui/js/users.js")),
@@ -53,19 +56,37 @@ pub fn render(project: &str, outputs: &[(&str, &str)], params: Option<&Params>) 
     data.push_str(&settings(params).to_string());
     data.push('}');
 
+    page(project, &data, false)
+}
+
+/// The page of `serve`: the controls instead of the settings line, and
+/// `js/serve.js` as its script. `data` holds the initial settings and the
+/// names of the modes and metrics.
+pub fn render_live(project: &str, data: &serde_json::Value) -> Result<String> {
+    page(project, &data.to_string(), true)
+}
+
+fn page(project: &str, data: &str, live: bool) -> Result<String> {
     let mut env = Environment::new();
     env.add_template("report.html", TEMPLATE)?;
+    let script = if live {
+        String::new()
+    } else {
+        inline_modules()
+    };
     let page = env.get_template("report.html")?.render(context! {
         project,
+        live,
         version => env!("CARGO_PKG_VERSION"),
         style => Value::from_safe_string(STYLE.to_owned()),
-        script => Value::from_safe_string(inline_modules()),
-        data => Value::from_safe_string(script_safe(&data)),
+        script => Value::from_safe_string(script),
+        data => Value::from_safe_string(script_safe(data)),
     })?;
     Ok(page)
 }
 
-fn settings(params: Option<&Params>) -> serde_json::Value {
+/// The settings as the page shows them.
+pub fn settings(params: Option<&Params>) -> serde_json::Value {
     match params {
         Some(p) => json!({
             "mode": match p.compat {
