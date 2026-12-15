@@ -206,6 +206,21 @@ What podman compose stack will do:
     ```
 1. You can find exported JSON files and HTML report inside `output` sub-directories.
 
+#### Screenshots
+The old tool's Python 2.7 GUI, started by `./start.sh` inside podman: select the
+`repo_data.json` that Gitana exported, set the primary developer knowledge
+(`1/D` by default), the secondary developer knowledge proportion, the detail
+level and the metric (last change, multiple changes, distinct changes or
+weighted distinct changes), then click `Execute`:
+
+![Old busfactor GUI](./docs/old-busfactor-gui.png)
+
+The report that busfactor then opens in a new Chromium tab: a summary of the
+developers and file extensions, the bus factor, the relevance of each
+developer, and the branches, tags and directories below:
+
+![Old busfactor report](./docs/old-report.png)
+
 #### Run it on pytest-dev/pytest
 Use settings from `old-busfactor-podman/.env.pytest`, e.g.,: 
 ```bash
