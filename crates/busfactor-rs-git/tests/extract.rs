@@ -213,6 +213,25 @@ fn one_ref_resolves_like_git() {
     assert_eq!(named.commits.len(), 3);
 }
 
+/// A history file holds every ref; fixed mode resolved from it equals
+/// fixed mode on that ref alone.
+#[test]
+fn fixed_mode_from_all_refs_equals_one_ref() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-all-vs-one");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    sample_repo(&dir);
+    for reference in ["origin/main", "v1"] {
+        let read = |refs| {
+            busfactor_rs_git::extract_with_progress(&dir, Some(reference), refs, &mut |_, _| {})
+                .unwrap()
+        };
+        let all = read(Refs::All);
+        assert_eq!(all.refs.len(), 2);
+        assert_eq!(history::resolve(&all), history::resolve(&read(Refs::One)));
+    }
+}
+
 #[test]
 fn a_repository_without_remotes_uses_its_local_branches() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-local");

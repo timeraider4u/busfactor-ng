@@ -31,6 +31,10 @@ impl Strategy {
         Strategy::WeightedDistinctChanges,
     ];
 
+    pub fn from_name(name: &str) -> Option<Strategy> {
+        Strategy::ALL.into_iter().find(|s| s.name() == name)
+    }
+
     /// The old tool's name for the strategy.
     pub fn name(self) -> &'static str {
         match self {

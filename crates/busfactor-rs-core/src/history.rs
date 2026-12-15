@@ -137,6 +137,58 @@ impl RawHistory {
     pub fn ref_name(&self, id: RefId) -> &str {
         &self.refs[id as usize]
     }
+
+    /// The history file: this history as JSON, with the format's name and
+    /// version. It holds what both modes need, so one file serves both.
+    /// The CLI writes it gzip-compressed.
+    pub fn to_file_json(&self) -> String {
+        serde_json::to_string(&HistoryFile {
+            format: FILE_FORMAT.into(),
+            version: FILE_VERSION,
+            history: self,
+        })
+        .expect("a history serializes")
+    }
+
+    /// Reads a history file written by [`RawHistory::to_file_json`].
+    pub fn from_file_json(text: &str) -> Result<RawHistory, FileError> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: Option<String>,
+            version: Option<u32>,
+        }
+        let header: Header = serde_json::from_str(text).map_err(FileError::Json)?;
+        match (header.format.as_deref(), header.version) {
+            (Some(FILE_FORMAT), Some(FILE_VERSION)) => {}
+            (Some(FILE_FORMAT), Some(version)) => return Err(FileError::Version(version)),
+            _ => return Err(FileError::NotAHistoryFile),
+        }
+        let file: HistoryFile<RawHistory> = serde_json::from_str(text).map_err(FileError::Json)?;
+        Ok(file.history)
+    }
+}
+
+/// The `format` field of a history file.
+pub const FILE_FORMAT: &str = "busfactor-rs-history";
+/// The `version` field of history files this build reads and writes. A
+/// change to [`RawHistory`] that older builds cannot read raises it.
+pub const FILE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct HistoryFile<H> {
+    format: String,
+    version: u32,
+    history: H,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error("not a busfactor-rs history file (no \"format\": \"{FILE_FORMAT}\")")]
+    NotAHistoryFile,
+    #[error("history file version {0}; this build reads version {FILE_VERSION}")]
+    Version(u32),
+    #[error(transparent)]
+    Json(serde_json::Error),
 }
 
 impl File {
@@ -258,15 +310,26 @@ impl HistoryBuilder {
 /// path is followed. A file without a change among the commits (untouched
 /// since a shallow boundary) keeps an empty change list. Every change is
 /// in the one ref of a fixed-mode history.
+///
+/// Only commits of the analyzed ref count, so a history read with every
+/// ref (as the history file holds it) gives the same result as one read
+/// with only that ref.
 pub fn resolve(raw: &RawHistory) -> History {
     let mut builder = HistoryBuilder::new(&raw.project, raw.ref_name(raw.reference));
-    let ref_ids: Vec<RefId> = raw.refs.iter().map(|r| builder.ref_id(r)).collect();
-    for commit in &raw.commits {
-        builder
-            .commit_id(commit.commit.clone())
-            .expect("raw commits have unique shas");
-    }
+    // Raw commit index → commit id, for commits of the analyzed ref.
+    let ids: Vec<Option<CommitId>> = raw
+        .commits
+        .iter()
+        .map(|c| {
+            c.refs.contains(&raw.reference).then(|| {
+                builder
+                    .commit_id(c.commit.clone())
+                    .expect("raw commits have unique shas")
+            })
+        })
+        .collect();
     builder.mailmap(raw.mailmap.clone());
+    let reference = builder.ref_id(raw.ref_name(raw.reference));
 
     let mut changes: Vec<Vec<Change>> = vec![Vec::new(); raw.tip_files.len()];
     // Path → the tip file whose history it holds at this point of the walk.
@@ -277,6 +340,7 @@ pub fn resolve(raw: &RawHistory) -> History {
         .map(|(i, p)| (p.as_str(), i))
         .collect();
     for (ci, commit) in raw.commits.iter().enumerate().rev() {
+        let Some(id) = ids[ci] else { continue };
         for change in &commit.changes {
             let Some(&file) = tracked.get(change.path.as_str()) else {
                 continue;
@@ -292,10 +356,9 @@ pub fn resolve(raw: &RawHistory) -> History {
                     tracked.insert(from, file);
                 }
             }
-            let refs = commit.refs.iter().map(|&r| ref_ids[r as usize]).collect();
             changes[file].push(Change {
-                commit: ci as CommitId,
-                refs,
+                commit: id,
+                refs: vec![reference],
             });
         }
     }
@@ -461,5 +524,49 @@ mod tests {
             ]
         );
         assert_eq!(h.files[1].changes[0].refs, [0]);
+    }
+
+    /// A history read with every ref resolves like one read with only the
+    /// analyzed ref.
+    #[test]
+    fn fixed_resolve_ignores_other_refs() {
+        use ChangeKind::*;
+        let one = raw(
+            vec![
+                vec![change("a.py", Added, 1, 0)],
+                vec![change("a.py", Modified, 1, 0)],
+            ],
+            &["a.py"],
+        );
+        // The same commits, a feature-branch commit between them, and the
+        // analyzed ref second.
+        let mut all = one.clone();
+        all.refs.insert(0, "feature".into());
+        all.reference = 1;
+        all.commits[0].refs = vec![0, 1];
+        all.commits[1].refs = vec![1];
+        let mut side = all.commits[1].clone();
+        side.commit.sha = "side".into();
+        side.changes = vec![change("a.py", Modified, 2, 0)];
+        side.refs = vec![0];
+        all.commits.insert(1, side);
+        assert_eq!(resolve(&all), resolve(&one));
+    }
+
+    #[test]
+    fn history_file_round_trip_and_version_check() {
+        let h = raw(vec![vec![change("a", ChangeKind::Added, 1, 0)]], &["a"]);
+        let text = h.to_file_json();
+        assert!(text.starts_with(r#"{"format":"busfactor-rs-history","version":1,"#));
+        assert_eq!(RawHistory::from_file_json(&text).unwrap(), h);
+        let newer = text.replace(r#""version":1"#, r#""version":2"#);
+        assert!(matches!(
+            RawHistory::from_file_json(&newer),
+            Err(FileError::Version(2))
+        ));
+        assert!(matches!(
+            RawHistory::from_file_json(r#"{"files":[]}"#),
+            Err(FileError::NotAHistoryFile)
+        ));
     }
 }

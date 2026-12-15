@@ -241,13 +241,14 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 
 ### v2: local web server
 
-- [ ] **M6 WebAssembly and history file**
+- [x] **M6 WebAssembly and history file**
 
     Done when the core in a browser gives the same numbers as natively.
 
-    - [ ] `busfactor-rs-wasm` bindings
-    - [ ] Versioned history file export
-    - [ ] Open question: the history file format (JSON, compressed JSON or a binary format)
+    - [x] `busfactor-rs-wasm` bindings: an `Analysis` class reads a history file once and returns the old tool's output files for any mode, metric, X and Y
+    - [x] Versioned history file export: `export --history` writes every branch and tag, so one file serves both modes; `compute --history` reads it
+    - [x] History file format: gzip-compressed JSON with a format name and version. Django's full history takes 2.9 MB (plain JSON 27 MB, binary 12.8 MB, binary + zstd 2.5 MB)
+    - [x] Browser check in `scripts/check.sh`: headless Firefox gives byte-identical output files for busfactor, pytest and django (both modes, 4 metrics, 2 X/Y pairs). A recompute of django takes about 0.12 s in the browser, 0.08 s natively
 - [ ] **M7 serve**
     - [ ] Localhost only, with a token in the URL
     - [ ] Opens the default browser and loads a history file

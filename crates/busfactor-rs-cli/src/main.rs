@@ -6,15 +6,15 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use busfactor_rs_core::compat::Compat;
 use busfactor_rs_core::history::{self, History, RawHistory};
-use busfactor_rs_core::legacy;
 use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
+use busfactor_rs_core::{compat, legacy};
 use busfactor_rs_git::{CloneOptions, Refs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -36,7 +36,7 @@ struct Cli {
     quiet: bool,
     /// legacy: the old tool's numbers exactly. fixed: its quirks corrected
     /// and only one ref analyzed (see docs/fixed-mode.md). Used by analyze,
-    /// compute and export.
+    /// compute and export --legacy-json; a history file holds both.
     #[arg(long, global = true, value_enum, default_value_t = Mode::Legacy, env = "BUSFACTOR_MODE")]
     mode: Mode,
     #[command(subcommand)]
@@ -54,8 +54,9 @@ enum Command {
     /// Write the HTML report for a directory of the old tool's JSON files,
     /// such as the old tool's own output.
     Report(ReportArgs),
-    /// Write a repository's history as Gitana's repo_data.json, for checking
-    /// against the old tool.
+    /// Write a repository's history as a history file, which compute and
+    /// the browser read, or as Gitana's repo_data.json, for checking against
+    /// the old tool.
     Export(ExportArgs),
     /// Go from legacy to fixed mode one correction at a time and print, as
     /// Markdown, how many results each correction changes. Ignores --mode.
@@ -85,9 +86,8 @@ struct AnalyzeArgs {
 
 #[derive(Debug, Args)]
 struct ComputeArgs {
-    /// Gitana's repo_data.json, as exported for the old busfactor tool.
-    #[arg(long, value_name = "FILE", env = "BUSFACTOR_LEGACY_JSON")]
-    legacy_json: PathBuf,
+    #[command(flatten)]
+    input: HistoryFiles,
     #[command(flatten)]
     metric: MetricArgs,
     #[command(flatten)]
@@ -98,9 +98,21 @@ struct ComputeArgs {
 struct ExportArgs {
     #[command(flatten)]
     source: SourceArgs,
-    /// Where to write repo_data.json.
+    #[command(flatten)]
+    output: HistoryFiles,
+}
+
+/// One of the two history formats.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct HistoryFiles {
+    /// A history file of `export --history`: every branch and tag,
+    /// gzip-compressed JSON (plain JSON is read too).
+    #[arg(long, value_name = "FILE", env = "BUSFACTOR_HISTORY")]
+    history: Option<PathBuf>,
+    /// Gitana's repo_data.json, as exported for the old busfactor tool.
     #[arg(long, value_name = "FILE", env = "BUSFACTOR_LEGACY_JSON")]
-    legacy_json: PathBuf,
+    legacy_json: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -161,26 +173,20 @@ enum Mode {
     Fixed,
 }
 
-impl Mode {
-    fn compat(self) -> Compat {
-        match self {
-            Mode::Legacy => Compat::LEGACY,
-            Mode::Fixed => Compat::FIXED,
+impl From<Mode> for compat::Mode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Legacy => compat::Mode::Legacy,
+            Mode::Fixed => compat::Mode::Fixed,
         }
     }
+}
 
+impl Mode {
     fn refs(self) -> Refs {
         match self {
             Mode::Legacy => Refs::All,
             Mode::Fixed => Refs::One,
-        }
-    }
-
-    /// The history to compute from, by Gitana's rules or git's.
-    fn resolve(self, raw: &RawHistory) -> History {
-        match self {
-            Mode::Legacy => resolve_legacy(raw),
-            Mode::Fixed => history::resolve(raw),
         }
     }
 }
@@ -212,7 +218,7 @@ impl MetricArgs {
                 primary: self.primary,
                 secondary: self.secondary,
             },
-            compat: mode.compat(),
+            compat: compat::Mode::from(mode).compat(),
         }
     }
 }
@@ -458,24 +464,44 @@ fn write_report(args: ReportArgs) -> Result<()> {
 
 fn analyze(args: AnalyzeArgs, mode: Mode, ui: &Ui) -> Result<()> {
     let raw = read_source(&args.source, mode, ui)?;
-    let history = mode.resolve(&raw);
+    let history = resolve(mode, &raw);
     write_results(&history, &args.metric.params(mode), &args.output.output)
 }
 
-/// Gitana's file set and identities are taken as they are; `--mode fixed`
-/// changes only how the metric counts.
+/// From a history file, as `--mode` says. From Gitana's repo_data.json,
+/// Gitana's file set and identities are taken as they are and `--mode
+/// fixed` changes only how the metric counts.
 fn compute(args: ComputeArgs, mode: Mode) -> Result<()> {
-    let text = fs::read_to_string(&args.legacy_json)
-        .with_context(|| format!("reading {}", args.legacy_json.display()))?;
-    let history = legacy::read_repo_data(&text)
-        .with_context(|| format!("parsing {}", args.legacy_json.display()))?;
-    drop(text);
+    let history = match (&args.input.history, &args.input.legacy_json) {
+        (Some(path), _) => resolve(mode, &read_history_file(path)?),
+        (None, Some(path)) => {
+            let text =
+                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+            legacy::read_repo_data(&text).with_context(|| format!("parsing {}", path.display()))?
+        }
+        (None, None) => unreachable!("clap requires one"),
+    };
     write_results(&history, &args.metric.params(mode), &args.output.output)
 }
 
-/// Gitana's history, with a warning where its export would have stopped.
-fn resolve_legacy(raw: &RawHistory) -> History {
-    let (history, stop) = legacy::resolve_with_stop(raw);
+/// Reads a history file, gzip-compressed or not.
+fn read_history_file(path: &Path) -> Result<RawHistory> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut text)
+            .with_context(|| format!("decompressing {}", path.display()))?;
+        text
+    } else {
+        String::from_utf8(bytes).with_context(|| format!("reading {}", path.display()))?
+    };
+    RawHistory::from_file_json(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// The history to compute from, by Gitana's rules or git's.
+fn resolve(mode: Mode, raw: &RawHistory) -> History {
+    let (history, stop) = compat::Mode::from(mode).resolve(raw);
     if let Some(stop) = stop {
         warn!(
             "Warning: stopped at {} after {} files, as Gitana's export did: commit {} has an \
@@ -496,7 +522,7 @@ fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
     let analyzed = all.ref_name(all.reference).to_owned();
     let one = read_history(&repo.path, Some(&analyzed), Refs::One, ui)?;
     let text = evaluate::run(
-        &resolve_legacy(&all),
+        &resolve(Mode::Legacy, &all),
         &history::resolve(&one),
         &args.metric.params(Mode::Legacy),
         args.examples,
@@ -506,16 +532,29 @@ fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
 }
 
 fn export(args: ExportArgs, mode: Mode, ui: &Ui) -> Result<()> {
+    if let Some(path) = &args.output.history {
+        // Every ref and tag, so that the file serves both modes.
+        let repo = open_source(&args.source, true, ui)?;
+        let raw = read_history(&repo.path, args.source.reference.as_deref(), Refs::All, ui)?;
+        let file = fs::File::create(path).with_context(|| format!("writing {}", path.display()))?;
+        let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        gz.write_all(raw.to_file_json().as_bytes())
+            .and_then(|()| gz.finish().map(drop))
+            .with_context(|| format!("writing {}", path.display()))?;
+        info!(
+            "Wrote {} commits on {} refs to {}",
+            raw.commits.len(),
+            raw.refs.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let path = args.output.legacy_json.as_ref().expect("clap requires one");
     let raw = read_source(&args.source, mode, ui)?;
-    let history = mode.resolve(&raw);
-    let text = legacy::write_repo_data(&history, &mode.compat());
-    fs::write(&args.legacy_json, text)
-        .with_context(|| format!("writing {}", args.legacy_json.display()))?;
-    info!(
-        "Wrote {} files to {}",
-        history.files.len(),
-        args.legacy_json.display()
-    );
+    let history = resolve(mode, &raw);
+    let text = legacy::write_repo_data(&history, &compat::Mode::from(mode).compat());
+    fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    info!("Wrote {} files to {}", history.files.len(), path.display());
     Ok(())
 }
 

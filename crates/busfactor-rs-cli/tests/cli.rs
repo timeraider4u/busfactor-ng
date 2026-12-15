@@ -193,3 +193,78 @@ fn report_command_reads_old_output_without_references() {
     assert_eq!(outputs["files.json"], files);
     assert!(data["settings"].is_null());
 }
+
+/// Runs git in `dir` as `who` on day `day` of January 2020.
+fn git(dir: &std::path::Path, args: &[&str], who: &str, day: u32) {
+    let date = format!("2020-01-{day:02}T12:00:00Z");
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", who)
+        .env("GIT_AUTHOR_EMAIL", format!("{who}@example.org"))
+        .env("GIT_COMMITTER_NAME", who)
+        .env("GIT_COMMITTER_EMAIL", format!("{who}@example.org"))
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn compute_from_a_history_file_equals_analyze_in_both_modes() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-file");
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"], "ann", 1);
+    write("a.py", "1\n");
+    write("README", "r\n");
+    git(&repo, &["add", "."], "ann", 1);
+    git(&repo, &["commit", "-q", "-m", "c1"], "ann", 1);
+    git(&repo, &["checkout", "-q", "-b", "feature"], "bob", 2);
+    write("a.py", "1\n2\n");
+    git(&repo, &["commit", "-q", "-am", "c2"], "bob", 2);
+    git(&repo, &["checkout", "-q", "main"], "cy", 3);
+    write("README", "r\ns\n");
+    git(&repo, &["commit", "-q", "-am", "c3"], "cy", 3);
+    git(&repo, &["tag", "v1"], "cy", 3);
+
+    let run = |args: &[&str], extra: &[&std::path::Path]| {
+        Command::cargo_bin("busfactor-rs")
+            .unwrap()
+            .current_dir(&root)
+            .env_remove("BUSFACTOR_ENV_FILE")
+            .arg("--quiet")
+            .args(args)
+            .args(extra)
+            .assert()
+            .success();
+    };
+    let history = root.join("history.json.gz");
+    run(&["export", "--history"], &[&history, &repo]);
+    // gzip
+    assert_eq!(std::fs::read(&history).unwrap()[..2], [0x1f, 0x8b]);
+    for mode in ["legacy", "fixed"] {
+        let analyzed = root.join(format!("analyze-{mode}"));
+        let computed = root.join(format!("compute-{mode}"));
+        run(&["--mode", mode, "analyze", "-o"], &[&analyzed, &repo]);
+        run(
+            &["--mode", mode, "compute", "--history"],
+            &[&history, "-o".as_ref(), &computed],
+        );
+        for name in busfactor_rs_core::legacy::OUTPUT_FILES {
+            assert_eq!(
+                std::fs::read_to_string(analyzed.join(name)).unwrap(),
+                std::fs::read_to_string(computed.join(name)).unwrap(),
+                "{mode} {name}"
+            );
+        }
+    }
+    // Legacy counts bob's feature-branch change, fixed mode does not.
+    assert!(user_names(&root.join("compute-legacy")).contains(&"bob".to_owned()));
+    assert!(!user_names(&root.join("compute-fixed")).contains(&"bob".to_owned()));
+}

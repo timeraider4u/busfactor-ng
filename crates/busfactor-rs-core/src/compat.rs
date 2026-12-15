@@ -8,7 +8,50 @@ use std::collections::HashMap;
 
 use gix_mailmap::Snapshot;
 
-use crate::history::{Change, Commit, History, Identity};
+use crate::history::{self, Change, Commit, History, Identity, RawHistory};
+use crate::legacy::{self, ExportStop};
+
+/// `--mode` (D18): which rules turn git's history into the metric's input,
+/// and which compat flags the metric runs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// The old tool's numbers exactly: Gitana's rules, every ref.
+    Legacy,
+    /// The quirks corrected, only the analyzed ref (see docs/fixed-mode.md).
+    Fixed,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 2] = [Mode::Legacy, Mode::Fixed];
+
+    /// The name `--mode` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Legacy => "legacy",
+            Mode::Fixed => "fixed",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    pub fn compat(self) -> Compat {
+        match self {
+            Mode::Legacy => Compat::LEGACY,
+            Mode::Fixed => Compat::FIXED,
+        }
+    }
+
+    /// The history to compute from, by Gitana's rules or git's, and in
+    /// legacy mode where Gitana's export would have stopped.
+    pub fn resolve(self, raw: &RawHistory) -> (History, Option<ExportStop>) {
+        match self {
+            Mode::Legacy => legacy::resolve_with_stop(raw),
+            Mode::Fixed => (history::resolve(raw), None),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Compat {

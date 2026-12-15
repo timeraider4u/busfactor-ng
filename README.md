@@ -22,19 +22,33 @@ Needs [rustup](https://rustup.rs); `rust-toolchain.toml` selects the stable
 toolchain with `rustfmt`, `clippy` and the `wasm32-unknown-unknown` target.
 ```bash
 cargo build --release          # binary: target/release/busfactor-rs
-./scripts/check.sh             # fmt, clippy, tests, wasm32 build of the core
+./scripts/check.sh             # fmt, clippy, tests, wasm32 build, wasm in Firefox
+./scripts/build-wasm.sh        # browser module: target/wasm/pkg/
 ```
+
+The browser module needs `wasm-bindgen-cli` at the version of the
+`wasm-bindgen` crate in `Cargo.lock`; `build-wasm.sh` prints the
+`cargo install` command when it is missing.
 
 There is no hosted CI: run `./scripts/check.sh` before every commit.
 The parity tests also compare against the git-ignored baselines in
 `old-busfactor-podman/` (`output/` and `repos/`, the latter made by
 `scripts/baseline-repos.sh`). Missing ones are skipped and listed at the end of
 `check.sh`; `BUSFACTOR_REQUIRE_BASELINES=1 ./scripts/check.sh` fails on them
-instead.
+instead. The last step runs the browser module in headless Firefox and compares
+every output file with the native result for this repository's history; it is
+skipped, and listed, without `wasm-bindgen-cli` or Firefox. For other
+repositories:
+```bash
+busfactor-rs export --history django.json.gz path/to/django.git
+cargo run --release -p busfactor-rs-wasm --example browser-check -- \
+    target/wasm/pkg django.json.gz
+```
 
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
-WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
-`busfactor-rs-cli` (the `busfactor-rs` binary).
+WebAssembly-safe), `busfactor-rs-git` (git history extraction),
+`busfactor-rs-cli` (the `busfactor-rs` binary) and `busfactor-rs-wasm` (the
+core's bindings for the browser).
 
 ## Run busfactor-rs
 ```bash
@@ -53,8 +67,10 @@ xdg-open out/report.html
 | Command | Reads | Writes |
 | --- | --- | --- |
 | `analyze <URL_OR_PATH> -o DIR` | a git repository | the old tool's JSON files and `report.html` in DIR |
+| `compute --history FILE -o DIR` | a history file of `export --history` | the same as `analyze` |
 | `compute --legacy-json FILE -o DIR` | Gitana's `repo_data.json` | the same as `analyze` |
 | `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
+| `export <URL_OR_PATH> --history FILE` | a git repository | its history file: every branch and tag, so it serves both modes; gzip-compressed JSON |
 | `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
 | `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
 
@@ -74,6 +90,7 @@ The JSON files keep the old tool's names and format: `files.json`,
 | `--ref REF` | `BUSFACTOR_REF` | legacy: `origin/HEAD`'s target; fixed: `HEAD` | Ref to analyze. Legacy takes a remote-tracking branch (`origin/main`) or a tag, and reads all branches and tags as the old tool did. Fixed takes any revision. Cloning with `--ref origin/<branch>` fetches only that branch |
 | `--depth N` | `BUSFACTOR_DEPTH` | full history | Clone only N commits per ref (URLs only) |
 | `--clone-dir DIR` | `BUSFACTOR_CLONE_DIR` | a temporary directory | Keep the clone in this new directory |
+| `--history FILE` | `BUSFACTOR_HISTORY` | – | `compute`: the history file to read (gzip or plain JSON); `export`: the file to write |
 | `--legacy-json FILE` | `BUSFACTOR_LEGACY_JSON` | – | `compute`: Gitana's file to read; `export`: the file to write |
 | `--examples N` | – | `3` | `evaluate`: changed results listed per step and level |
 | `--env-file FILE` | `BUSFACTOR_ENV_FILE` | `./.env` if present | Read settings from this file |
