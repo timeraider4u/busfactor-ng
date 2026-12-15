@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Makes bare mirrors of the repositories behind the baseline runs in
-# old-busfactor-podman/output, in the git-ignored old-busfactor-podman/repos/:
+# baselines/runs, in the git-ignored baselines/repos/:
 # the analyzed branch at the commit_sha of repo_data.meta.json, without tags
 # outside its history. Cloning a mirror as the old podman setup cloned the
 # original (--single-branch --branch B --depth D) gives the baseline's
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-dest=old-busfactor-podman/repos
+dest=baselines/repos
 mkdir -p "$dest"
 
 # mirror NAME URL BRANCH SHA

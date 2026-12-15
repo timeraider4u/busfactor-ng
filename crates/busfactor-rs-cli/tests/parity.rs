@@ -10,8 +10,9 @@
 //! arbitrary, so those are compared as sets. Numbers must be equal exactly.
 //!
 //! `fixtures/busfactor` is committed and always checked. The baseline runs
-//! live in the git-ignored `old-busfactor-podman/output/`, mirrors of their
-//! repositories in `old-busfactor-podman/repos/` (made by
+//! live in the git-ignored `baselines/runs/` (copied from the old podman
+//! setup's `old-busfactor-podman/output/`, which a new podman run can
+//! overwrite), mirrors of their repositories in `baselines/repos/` (made by
 //! `scripts/baseline-repos.sh`); each is checked when present. A missing one
 //! is skipped and listed in `parity-skipped-<test>.txt` under
 //! `CARGO_TARGET_TMPDIR`, which `scripts/check.sh` reports; with
@@ -37,7 +38,7 @@ struct Baseline {
     run: &'static str,
     /// The metric of the run; all used X = 1/D and Y = 0.5.
     metric: &'static str,
-    /// Mirror `<repo>.git` under `old-busfactor-podman/repos/`.
+    /// Mirror `<repo>.git` under `baselines/repos/`.
     repo: &'static str,
     reference: &'static str,
     /// The run's clone depth.
@@ -322,7 +323,7 @@ fn committed_busfactor_fixture() {
 /// Step 1.
 #[test]
 fn local_baseline_runs() {
-    let root = workspace().join("old-busfactor-podman/output");
+    let root = workspace().join("baselines/runs");
     let mut skips = Skips::new("local_baseline_runs");
     for b in BASELINES {
         let dir = root.join(b.run);
@@ -330,7 +331,7 @@ fn local_baseline_runs() {
         if input.is_file() {
             check(b.run, b.metric, &input, &dir);
         } else {
-            skips.missing(format!("{0}: no old-busfactor-podman/output/{0}", b.run));
+            skips.missing(format!("{0}: no baselines/runs/{0}", b.run));
         }
     }
 }
@@ -351,12 +352,12 @@ fn source_args(b: &Baseline, mirror: &Path) -> Vec<String> {
 /// Step 2, and `analyze` end to end.
 #[test]
 fn local_baseline_runs_from_git() {
-    let root = workspace().join("old-busfactor-podman");
+    let root = workspace().join("baselines");
     // One export per repository, shared by its runs.
     let mut exported: BTreeMap<&str, PathBuf> = BTreeMap::new();
     let mut skips = Skips::new("local_baseline_runs_from_git");
     for b in BASELINES {
-        let expected = root.join("output").join(b.run);
+        let expected = root.join("runs").join(b.run);
         let mirror = root.join("repos").join(format!("{}.git", b.repo));
         if let Some((_, why)) = KNOWN_DIFFERENCES.iter().find(|(run, _)| *run == b.run) {
             eprintln!("skipped {} from git: {why}", b.run);

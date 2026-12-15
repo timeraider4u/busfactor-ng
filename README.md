@@ -37,8 +37,9 @@ module needs `wasm-bindgen-cli` at the version of the
 
 There is no hosted CI: run `./scripts/check.sh` before every commit.
 The parity tests also compare against the git-ignored baselines in
-`old-busfactor-podman/` (`output/` and `repos/`, the latter made by
-`scripts/baseline-repos.sh`). Missing ones are skipped and listed at the end of
+`baselines/`: `runs/`, copied from the old setup's `old-busfactor-podman/output/`
+so that a new podman run cannot overwrite them, and `repos/`, made by
+`scripts/baseline-repos.sh`. Missing ones are skipped and listed at the end of
 `check.sh`; `BUSFACTOR_REQUIRE_BASELINES=1 ./scripts/check.sh` fails on them
 instead. The last two steps use headless Firefox: the browser module must give
 every output file byte for byte as natively, for this repository's history;

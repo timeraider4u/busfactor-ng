@@ -3,7 +3,7 @@
 # Stops at the first failing step.
 #
 # The parity tests compare against the git-ignored baselines in
-# old-busfactor-podman/ and skip those that are missing; the skips are
+# baselines/ and skip those that are missing; the skips are
 # reported at the end. BUSFACTOR_REQUIRE_BASELINES=1 makes them fail instead.
 #
 # The wasm package is built first, so that busfactor-rs embeds the current
@@ -56,7 +56,7 @@ if [[ -z "$wasm_skipped" ]]; then
   step "the page of serve shows the native numbers"
   serve_history="$target/tmp/check-history.json.gz"
   serve_analysis="{\"source\": \"$(realpath .)\"}"
-  pytest=old-busfactor-podman/repos/pytest.git
+  pytest=baselines/repos/pytest.git
   if [[ -d "$pytest" ]]; then
     serve_history="$target/tmp/check-serve-history.json.gz"
     pytest_url="file://$(realpath "$pytest")"
@@ -74,7 +74,7 @@ if [[ -n "$skipped" || -n "$wasm_skipped" ]]; then
 fi
 if [[ -n "$skipped" ]]; then
   printf '\nParity baselines skipped\n'
-  printf '(see old-busfactor-podman/ and scripts/baseline-repos.sh):\n'
+  printf '(see baselines/ and scripts/baseline-repos.sh):\n'
   printf '  %s\n' "${skipped//$'\n'/$'\n'  }"
   printf 'Only the committed fixture was compared for these.\n'
 fi

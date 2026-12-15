@@ -41,7 +41,7 @@ lists the changed entries themselves.
 
 ```bash
 busfactor-rs evaluate --ref origin/9.2.x --depth 500 --metric last-change \
-    file://$PWD/old-busfactor-podman/repos/pytest.git
+    file://$PWD/baselines/repos/pytest.git
 ```
 
 The runs below used the baseline repositories and settings

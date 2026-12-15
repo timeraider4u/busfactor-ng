@@ -299,4 +299,4 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 - [SOM-Research/busfactor](https://github.com/SOM-Research/busfactor): `bus_factor_metric.py`, `bus_factor_gui.py`, `tool.py`, `js/initIndex.js`
 - [valeriocos/Gitana](https://github.com/valeriocos/Gitana): `exporters/json/json_exporter.py`, `util/file_util.py`
 - [atlanmod/busfactor\_demo](https://github.com/atlanmod/busfactor_demo): evaluation folders with alias and exclusion files
-- busfactor-ng repository: `old-busfactor-podman/` setup and the baseline runs in `old-busfactor-podman/output/`
+- busfactor-ng repository: `old-busfactor-podman/` setup and the baseline runs, copied to the git-ignored `baselines/runs/`

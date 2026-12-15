@@ -6,8 +6,9 @@
 old-busfactor-podman/output
 # but keep output directory itself
 !old-busfactor-podman/output/.keep
-# Clones of the baseline repositories (scripts/baseline-repos.sh)
-old-busfactor-podman/repos
+# Parity baselines: runs copied from old-busfactor-podman/output and
+# mirrors of their repositories (scripts/baseline-repos.sh)
+/baselines/
 
 # Ignore local check-outs of the old tools (busfactor_demo, busfactor, Gitana)
 /busfactor_demo/

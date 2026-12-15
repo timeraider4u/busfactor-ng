@@ -10,7 +10,7 @@ export function fromOutputFiles(outputs, settings) {
   return {
     project: get("project_info.json", "project_info").name,
     users: get("user_relevance.json", "user_relevance"),
-    // Missing from the baseline runs in old-busfactor-podman/output.
+    // Missing from the baseline runs in baselines/runs.
     refs: get(".references.json", "references"),
     dirs: get("dirs.json", "dirs"),
     files: get("files.json", "files"),
