@@ -129,8 +129,47 @@ fn report_holds_exactly_the_json_output() {
     }
     assert_eq!(
         data["settings"],
-        serde_json::json!({"metric": "last_change", "x": 0.25, "y": 0.5})
+        serde_json::json!({"mode": "legacy", "metric": "last_change", "x": 0.25, "y": 0.5})
     );
+}
+
+/// The users in a `user_relevance.json`.
+fn user_names(dir: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(dir.join("user_relevance.json")).unwrap();
+    let users: serde_json::Value = serde_json::from_str(&text).unwrap();
+    users["user_relevance"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn fixed_mode_corrects_the_legacy_quirks() {
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mode");
+    let _ = std::fs::remove_dir_all(&out);
+    let compute = |mode: &str| {
+        Command::cargo_bin("busfactor-rs")
+            .unwrap()
+            .env_remove("BUSFACTOR_ENV_FILE")
+            .env("BUSFACTOR_MODE", mode)
+            .args(["--quiet", "compute", "--legacy-json"])
+            .arg(fixture_dir().join("repo_data.json"))
+            .arg("-o")
+            .arg(out.join(mode))
+            .assert()
+            .success();
+    };
+    compute("legacy");
+    compute("fixed");
+    // Legacy lists the committer "GitHub"; fixed mode only authors.
+    let legacy = user_names(&out.join("legacy"));
+    let fixed = user_names(&out.join("fixed"));
+    assert!(legacy.contains(&"GitHub".to_owned()));
+    assert!(!fixed.contains(&"GitHub".to_owned()));
+    let html = std::fs::read_to_string(out.join("fixed/report.html")).unwrap();
+    assert_eq!(report_data(&html)["settings"]["mode"], "fixed");
 }
 
 #[test]

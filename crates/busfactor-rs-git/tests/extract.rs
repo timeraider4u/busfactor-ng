@@ -3,8 +3,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use busfactor_rs_core::history::{ChangeKind, RawHistory};
+use busfactor_rs_core::compat::Compat;
+use busfactor_rs_core::history::{self, ChangeKind, RawHistory};
 use busfactor_rs_core::legacy;
+use busfactor_rs_git::Refs;
 
 fn git(dir: &Path, args: &[&str], who: (&str, &str), day: u32) {
     let date = format!("2020-01-{day:02}T12:00:00Z");
@@ -158,10 +160,57 @@ fn resolves_like_gitana() {
     assert_eq!(files, [("b.bin", 1), ("src/c.txt", 3), ("d.txt", 1)]);
 
     // Identities by email: "ann" <ANN@…> is Ann.
-    let compat = busfactor_rs_core::compat::Compat::LEGACY;
-    let ids = compat.identities(&h.commits);
+    let ids = Compat::LEGACY.identities(&h);
     let renamer = h.files[1].changes[0].commit as usize;
     assert_eq!(ids[renamer][0].name, "Ann");
+}
+
+#[test]
+fn one_ref_resolves_like_git() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extract-one");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    sample_repo(&dir);
+    let raw =
+        busfactor_rs_git::extract_with_progress(&dir, None, Refs::One, &mut |_, _| {}).unwrap();
+    // HEAD, named after its branch.
+    assert_eq!(raw.refs, ["main"]);
+    assert_eq!(raw.commits.len(), 5);
+    assert_eq!(raw.tip_files, ["b.bin", "d.txt", "keep.txt", "src/c.txt"]);
+
+    let h = history::resolve(&raw);
+    let days: Vec<(&str, Vec<&str>)> = h
+        .files
+        .iter()
+        .map(|f| {
+            let days = f
+                .changes
+                .iter()
+                .map(|c| &h.commit(c.commit).authored_date[8..10])
+                .collect();
+            (f.path.as_str(), days)
+        })
+        .collect();
+    // keep.txt's line removal counts; src/c.txt follows its rename.
+    assert_eq!(
+        days,
+        [
+            ("b.bin", vec!["01"]),
+            ("d.txt", vec!["04"]),
+            ("keep.txt", vec!["02", "01"]),
+            ("src/c.txt", vec!["03", "02", "01"]),
+        ]
+    );
+    // No .mailmap: "ann" stays as recorded.
+    let ids = Compat::FIXED.identities(&h);
+    let renamer = h.files[3].changes[0].commit as usize;
+    assert_eq!(ids[renamer][0].name, "ann");
+
+    let named =
+        busfactor_rs_git::extract_with_progress(&dir, Some("v1"), Refs::One, &mut |_, _| {})
+            .unwrap();
+    assert_eq!(named.refs, ["v1"]);
+    assert_eq!(named.commits.len(), 3);
 }
 
 #[test]

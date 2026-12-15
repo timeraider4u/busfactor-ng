@@ -1,11 +1,14 @@
 //! Compat flags, one per legacy quirk that changes a produced number (D17).
 //!
 //! `--mode` picks a whole set (D18); tests and the old-versus-new evaluation
-//! flip single flags in code. Fixed mode (`Compat::fixed`) arrives in M5.
+//! flip single flags in code.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::history::{Change, Commit, Identity};
+use gix_mailmap::Snapshot;
+
+use crate::history::{Change, Commit, History, Identity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Compat {
@@ -15,17 +18,23 @@ pub struct Compat {
     /// Add committers, not only authors, to the user list
     /// (`user_relevance.json` then lists them with knowledge 0).
     pub committers_are_users: bool,
-    /// Group `exts.json` by the lowercased last dot segment of the extension;
-    /// `extension_relevance.json` always uses the raw extension.
-    pub exts_lowercase_last_segment: bool,
+    /// `extension_relevance.json` counts raw extensions, while `exts.json`
+    /// groups by the lowercased extension. Without it both lowercase.
+    pub raw_extension_relevance: bool,
     /// Distinct and weighted distinct changes start from a previous author
     /// of `""`, so a leading run of changes by an author with an empty name
     /// is dropped.
     pub drop_leading_empty_author: bool,
     /// Gitana's identity matching (D19): one person per email, compared
-    /// case-insensitively, named as first seen. Without it identities count
-    /// as recorded (`.mailmap` arrives with fixed mode).
+    /// case-insensitively, named as first seen. Without it the repository's
+    /// `.mailmap` applies, and the metric counts one person per name, as
+    /// `git shortlog` does.
     pub first_name_per_email: bool,
+    /// Round percentages as Python 2.7 did: the exact binary value, so
+    /// 5.265 (stored as 5.26499…) gives 5.26. Without it the shortest
+    /// decimal that reads back as the value is rounded, half away from
+    /// zero: 5.27.
+    pub py27_rounding: bool,
 }
 
 impl Compat {
@@ -33,9 +42,20 @@ impl Compat {
     pub const LEGACY: Compat = Compat {
         duplicate_changes_per_ref: true,
         committers_are_users: true,
-        exts_lowercase_last_segment: true,
+        raw_extension_relevance: true,
         drop_leading_empty_author: true,
         first_name_per_email: true,
+        py27_rounding: true,
+    };
+
+    /// Every legacy quirk corrected: `--mode fixed` (v1.1).
+    pub const FIXED: Compat = Compat {
+        duplicate_changes_per_ref: false,
+        committers_are_users: false,
+        raw_extension_relevance: false,
+        drop_leading_empty_author: false,
+        first_name_per_email: false,
+        py27_rounding: false,
     };
 
     /// How many times `change` counts in a file's change list.
@@ -47,22 +67,77 @@ impl Compat {
         }
     }
 
-    /// The resolved author and committer of every commit, in `commits` order.
+    /// The resolved author and committer of every commit, in
+    /// `history.commits` order.
     ///
     /// With `first_name_per_email`, [`GitanaUsers`] decides; an identity
-    /// Gitana could not store counts as recorded.
-    pub fn identities<'a>(&self, commits: &'a [Commit]) -> Vec<[&'a Identity; 2]> {
+    /// Gitana could not store counts as recorded. Without it the history's
+    /// `.mailmap` decides.
+    pub fn identities<'a>(&self, history: &'a History) -> Vec<[Cow<'a, Identity>; 2]> {
+        let commits = &history.commits;
         if !self.first_name_per_email {
-            return commits.iter().map(|c| [&c.author, &c.committer]).collect();
+            let mailmap = Mailmap::new(history.mailmap.as_deref());
+            return commits
+                .iter()
+                .map(|c| [mailmap.resolve(&c.author), mailmap.resolve(&c.committer)])
+                .collect();
         }
         let mut users = GitanaUsers::default();
         commits
             .iter()
-            .map(|c| {
+            .map(|c: &Commit| {
                 let author = users.lookup(&c.author).unwrap_or(&c.author);
-                [author, users.lookup(&c.committer).unwrap_or(&c.committer)]
+                let committer = users.lookup(&c.committer).unwrap_or(&c.committer);
+                [Cow::Borrowed(author), Cow::Borrowed(committer)]
             })
             .collect()
+    }
+
+    /// A percentage rounded to 2 decimals, as `py27_rounding` says.
+    pub fn round(&self, x: f64) -> f64 {
+        if self.py27_rounding {
+            crate::metric::round_py27(x, 2)
+        } else {
+            crate::metric::round_decimal(x, 2)
+        }
+    }
+}
+
+/// A repository's `.mailmap`, as git applies it: emails and names compare
+/// case-insensitively, and an entry naming the commit's name wins over one
+/// with only its email.
+pub struct Mailmap(Option<Snapshot>);
+
+impl Mailmap {
+    pub fn new(text: Option<&str>) -> Self {
+        Mailmap(text.map(|t| Snapshot::from_bytes(t.as_bytes())))
+    }
+
+    /// `who` with the name and email the mailmap gives, or as recorded.
+    pub fn resolve<'a>(&self, who: &'a Identity) -> Cow<'a, Identity> {
+        let Some(snapshot) = &self.0 else {
+            return Cow::Borrowed(who);
+        };
+        let signature = gix_actor::SignatureRef {
+            name: who.name.as_bytes().into(),
+            email: who.email.as_bytes().into(),
+            time: "",
+        };
+        match snapshot.try_resolve_ref(signature) {
+            None => Cow::Borrowed(who),
+            Some(mapped) => {
+                let text = |b: Option<&gix_actor::bstr::BStr>, raw: &str| {
+                    b.map_or_else(
+                        || raw.to_owned(),
+                        |b| String::from_utf8_lossy(b).into_owned(),
+                    )
+                };
+                Cow::Owned(Identity {
+                    name: text(mapped.name, &who.name),
+                    email: text(mapped.email, &who.email),
+                })
+            }
+        }
     }
 }
 
@@ -132,9 +207,17 @@ mod tests {
             commit(("Cy", ""), ("cy", "")),
             commit(("Bob", ""), ("Dee", "dee@x.org")),
         ];
+        let history = History {
+            project: String::new(),
+            reference: 0,
+            refs: vec!["main".into()],
+            commits: commits.to_vec(),
+            files: Vec::new(),
+            mailmap: None,
+        };
         let names = |compat: Compat| -> Vec<[String; 2]> {
             compat
-                .identities(&commits)
+                .identities(&history)
                 .iter()
                 .map(|[a, c]| [a.name.clone(), c.name.clone()])
                 .collect()
@@ -161,5 +244,34 @@ mod tests {
         let cy = &commits[2].author;
         assert!(users.lookup(cy).is_none());
         assert_eq!(users.lookup(&commits[2].committer), Some(cy));
+    }
+
+    #[test]
+    fn mailmap_maps_by_email_and_by_name() {
+        let who = |name: &str, email: &str| Identity {
+            name: name.into(),
+            email: email.into(),
+        };
+        let map = Mailmap::new(Some(
+            "# comment\n\
+             Ann Lee <ann@x.org>\n\
+             Ann Lee <ann@x.org> <ann@old.org>\n\
+             Bob <bob@x.org> bobby <BOB@home>\n",
+        ));
+        let resolved = |name, email| map.resolve(&who(name, email)).into_owned();
+        assert_eq!(resolved("ann", "ANN@x.org"), who("Ann Lee", "ann@x.org"));
+        assert_eq!(
+            resolved("A. Lee", "ann@old.org"),
+            who("Ann Lee", "ann@x.org")
+        );
+        assert_eq!(resolved("Bobby", "bob@home"), who("Bob", "bob@x.org"));
+        // The entry names "bobby": another name with that email keeps its
+        // name. gix takes the email's case from the mailmap, where git keeps
+        // it; fixed mode counts people by name, so that changes nothing.
+        assert_eq!(resolved("Robert", "bob@home"), who("Robert", "BOB@home"));
+        assert!(matches!(
+            Mailmap::new(None).resolve(&who("a", "b")),
+            Cow::Borrowed(_)
+        ));
     }
 }

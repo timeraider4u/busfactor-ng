@@ -229,12 +229,15 @@ Each phase ends with something runnable; the old podman setup stays untouched as
 
 ### v1.1: fixed mode
 
-- [ ] **M5 Fixed mode**
-    - [ ] `--mode fixed` with the corrections listed under findings
-    - [ ] One ref per run: HEAD by default, or a named ref
-    - [ ] Old-versus-new evaluation (validation step 3)
-    - [ ] Speed numbers (validation step 4)
-    - [ ] Open question: keep Python 2.7 rounding in fixed mode, or switch to plain decimal rounding
+- [x] **M5 Fixed mode**
+
+    Done when `--mode fixed` runs end to end and every changed number is explained. Corrections, evaluation and speed are in `docs/fixed-mode.md`.
+
+    - [x] `--mode fixed` with the corrections listed under findings: files at the ref's tip with renames followed, commit order, `.mailmap` with one person per name, only authors as users
+    - [x] One ref per run: HEAD by default, or a named ref
+    - [x] Old-versus-new evaluation (validation step 3): the `evaluate` command, run on busfactor, pytest (all four metrics) and django
+    - [x] Speed numbers (validation step 4): pytest at depth 500 takes 3.7 s instead of 15–20 minutes; django's full history 67 s
+    - [x] Rounding: fixed mode rounds the decimal value (5.265 → 5.27); legacy mode keeps Python 2.7's rounding
 
 ### v2: local web server
 

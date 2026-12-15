@@ -11,6 +11,8 @@
 //!   commit at a shallow boundary is diffed against its parent if another
 //!   ref brought that in, and reports none otherwise;
 //! - line counts follow `git diff --numstat`.
+//!
+//! [`Refs::One`] reads only the analyzed ref instead (fixed mode, D10).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -63,6 +65,8 @@ pub struct CloneOptions {
     pub branch: Option<String>,
     /// Fetch only this many commits of each ref, as `git clone --depth`.
     pub depth: Option<NonZeroU32>,
+    /// Fetch tags: with `branch`, those in its history; otherwise all.
+    pub tags: bool,
 }
 
 /// Clones `url` into `dest` without checking out files; `extract` reads
@@ -75,16 +79,24 @@ pub fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(), Error
     if let Some(depth) = options.depth {
         prepare = prepare.with_shallow(Shallow::DepthAtRemote(depth));
     }
-    if let Some(branch) = &options.branch {
-        let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let tags = match (options.tags, &options.branch) {
+        (false, _) => Tags::None,
+        (true, Some(_)) => Tags::Included,
+        (true, None) => Tags::All,
+    };
+    let branch = options.branch.clone();
+    if let Some(branch) = &branch {
         prepare = prepare
             .with_ref_name(Some(branch.as_str()))
-            .context(|| format!("branch {branch}"))?
-            .configure_remote(move |mut remote| {
-                remote.replace_refspecs([spec.as_str()], Direction::Fetch)?;
-                Ok(remote.with_fetch_tags(Tags::Included))
-            });
+            .context(|| format!("branch {branch}"))?;
     }
+    prepare = prepare.configure_remote(move |mut remote| {
+        if let Some(branch) = &branch {
+            let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+            remote.replace_refspecs([spec.as_str()], Direction::Fetch)?;
+        }
+        Ok(remote.with_fetch_tags(tags))
+    });
     let interrupt = AtomicBool::new(false);
     let (repo, _) = prepare
         .fetch_only(gix::progress::Discard, &interrupt)
@@ -98,41 +110,39 @@ const RENAME_LIMIT: usize = 400;
 /// Git looks for NUL bytes in this many leading bytes to call content binary.
 const BINARY_PROBE: usize = 8000;
 
-/// Reads the repository at `path`. `reference` names the ref to analyze,
-/// `origin/HEAD`'s target when `None`.
-pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error> {
-    extract_with_progress(path, reference, &mut |_, _| {})
+/// Which refs to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refs {
+    /// Every branch and tag, as Gitana did (legacy mode). The analyzed ref
+    /// is one of them, `origin/HEAD`'s target by default.
+    All,
+    /// Only the analyzed ref (fixed mode): any revision git understands,
+    /// `HEAD` by default.
+    One,
 }
 
-/// [`extract`], calling `progress(done, total)` after each commit read.
+/// Reads every ref of the repository at `path`, Gitana's way.
+/// `reference` names the ref to analyze, `origin/HEAD`'s target when `None`.
+pub fn extract(path: &Path, reference: Option<&str>) -> Result<RawHistory, Error> {
+    extract_with_progress(path, reference, Refs::All, &mut |_, _| {})
+}
+
+/// Reads the repository at `path`, calling `progress(done, total)` after
+/// each commit read.
 pub fn extract_with_progress(
     path: &Path,
     reference: Option<&str>,
+    which: Refs,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<RawHistory, Error> {
     let shown = path.display().to_string();
     let mut repo = gix::open(path).context(|| format!("opening {shown}"))?;
     repo.object_cache_size_if_unset(64 * 1024 * 1024);
 
-    let refs = list_refs(&repo)?;
-    if refs.is_empty() {
-        return Err(Error::NoRefs(shown));
-    }
-    let wanted = match reference {
-        Some(name) => name.to_owned(),
-        None => default_ref(&repo, &refs).ok_or_else(|| Error::NoDefaultRef(shown.clone()))?,
+    let (refs, reference) = match which {
+        Refs::All => all_refs(&repo, reference, &shown)?,
+        Refs::One => (vec![one_ref(&repo, reference)?], 0),
     };
-    let reference = refs
-        .iter()
-        .position(|(name, _)| *name == wanted)
-        .ok_or_else(|| Error::UnknownRef {
-            available: refs
-                .iter()
-                .map(|(n, _)| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-            wanted,
-        })?;
 
     // Refs per commit; walks stop at shallow boundaries.
     let mut commit_refs: HashMap<ObjectId, Vec<RefId>> = HashMap::new();
@@ -169,7 +179,85 @@ pub fn extract_with_progress(
         refs: refs.into_iter().map(|(name, _)| name).collect(),
         commits: commits.into_iter().map(|(c, _)| c).collect(),
         mailmap: mailmap(&repo, tip)?,
+        tip_files: tree_files(&repo, tip)?,
     })
+}
+
+/// Every branch and tag, and the index of the one to analyze.
+fn all_refs(
+    repo: &Repository,
+    reference: Option<&str>,
+    shown: &str,
+) -> Result<(Vec<(String, ObjectId)>, usize), Error> {
+    let refs = list_refs(repo)?;
+    if refs.is_empty() {
+        return Err(Error::NoRefs(shown.to_owned()));
+    }
+    let wanted = match reference {
+        Some(name) => name.to_owned(),
+        None => default_ref(repo, &refs).ok_or_else(|| Error::NoDefaultRef(shown.to_owned()))?,
+    };
+    let reference = refs
+        .iter()
+        .position(|(name, _)| *name == wanted)
+        .ok_or_else(|| Error::UnknownRef {
+            available: refs
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            wanted,
+        })?;
+    Ok((refs, reference))
+}
+
+/// The one ref to analyze, named as given; `HEAD` by default, named after
+/// the branch it points to.
+fn one_ref(repo: &Repository, reference: Option<&str>) -> Result<(String, ObjectId), Error> {
+    let spec = reference.unwrap_or("HEAD");
+    let tip = repo
+        .rev_parse_single(spec)
+        .context(|| format!("resolving {spec}"))?
+        .object()
+        .context(|| format!("reading {spec}"))?
+        .peel_to_commit()
+        .context(|| format!("{spec} is not a commit"))?
+        .id;
+    let name = match reference {
+        Some(name) => name.to_owned(),
+        None => repo
+            .head_name()
+            .ok()
+            .flatten()
+            .map(|n| n.shorten().to_str_lossy().into_owned())
+            .unwrap_or_else(|| "HEAD".to_owned()),
+    };
+    Ok((name, tip))
+}
+
+/// Every path in the tree of `tip` that is not a directory, sorted by
+/// bytes as git lists them.
+fn tree_files(repo: &Repository, tip: ObjectId) -> Result<Vec<String>, Error> {
+    let tree = repo
+        .find_commit(tip)
+        .context(|| format!("reading {tip}"))?
+        .tree()
+        .context(|| format!("reading the tree of {tip}"))?;
+    let mut recorder = gix::traverse::tree::Recorder::default();
+    tree.traverse()
+        .breadthfirst(&mut recorder)
+        .context(|| format!("listing the tree of {tip}"))?;
+    let mut paths: Vec<_> = recorder
+        .records
+        .into_iter()
+        .filter(|e| !e.mode.is_tree())
+        .map(|e| e.filepath)
+        .collect();
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|p| p.to_str_lossy().into_owned())
+        .collect())
 }
 
 /// Remote-tracking branches and tags with the commit each points to; local

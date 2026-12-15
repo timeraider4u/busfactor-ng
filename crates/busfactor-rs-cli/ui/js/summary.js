@@ -7,12 +7,13 @@ const METRICS = {
   weighted_distinct_changes: "weighted distinct changes",
 };
 
-/** The settings line: metric, X and Y, when the report knows them. */
+/** The settings line: mode, metric, X and Y, when the report knows them. */
 export function renderSettings(model) {
   const s = model.settings;
   if (!s) return "";
   const x = s.x === null ? "1/D" : String(s.x);
   return (
+    `Mode: <strong>${esc(s.mode)}</strong> · ` +
     `Metric: <strong>${esc(METRICS[s.metric] || s.metric)}</strong> · ` +
     `X = <strong>${esc(x)}</strong> · Y = <strong>${esc(String(s.y))}</strong>`
   );

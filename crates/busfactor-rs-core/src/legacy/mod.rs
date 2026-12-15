@@ -12,7 +12,7 @@ use std::io::Write;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 
-pub use resolve::{PROJECT, resolve};
+pub use resolve::{ExportStop, PROJECT, resolve, resolve_with_stop};
 
 use crate::compat::Compat;
 use crate::history::{Change, Commit, File, History, HistoryBuilder, Identity, RefId};
@@ -340,7 +340,7 @@ fn simplejson<T: Serialize + ?Sized>(value: &T) -> String {
 /// ref, the sha in `additions`). Identities are resolved as `compat` says,
 /// as Gitana exported them.
 pub fn write_repo_data(history: &History, compat: &Compat) -> String {
-    let identities = compat.identities(&history.commits);
+    let identities = compat.identities(history);
     let reference = history.ref_name(history.reference);
     let mut out = String::new();
     for (index, file) in history.files.iter().enumerate() {
@@ -348,15 +348,15 @@ pub fn write_repo_data(history: &History, compat: &Compat) -> String {
         let mut file_changes = Vec::new();
         for change in &file.changes {
             let commit = history.commit(change.commit);
-            let [author, committer] = identities[change.commit as usize];
+            let [author, committer] = &identities[change.commit as usize];
             for &r in &change.refs {
                 commits.push(CommitRefOut {
                     sha: &commit.sha,
                     reference: history.ref_name(r),
                 });
                 file_changes.push(FileChangeOut {
-                    author: PersonOut::from(author),
-                    committer: PersonOut::from(committer),
+                    author: PersonOut::from(author.as_ref()),
+                    committer: PersonOut::from(committer.as_ref()),
                     authored_date: &commit.authored_date,
                     committed_date: &commit.committed_date,
                     additions: &commit.sha,

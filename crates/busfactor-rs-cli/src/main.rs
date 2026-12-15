@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use busfactor_rs_core::compat::Compat;
-use busfactor_rs_core::history::RawHistory;
+use busfactor_rs_core::history::{self, History, RawHistory};
 use busfactor_rs_core::legacy;
 use busfactor_rs_core::metric::{self, Params, Strategy, Thresholds};
-use busfactor_rs_git::CloneOptions;
+use busfactor_rs_git::{CloneOptions, Refs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
-use tracing::info;
+use tracing::{info, warn};
 
+mod evaluate;
 mod report;
 
 /// Bus factor analysis of git repositories.
@@ -33,6 +34,11 @@ struct Cli {
     /// Print only errors.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// legacy: the old tool's numbers exactly. fixed: its quirks corrected
+    /// and only one ref analyzed (see docs/fixed-mode.md). Used by analyze,
+    /// compute and export.
+    #[arg(long, global = true, value_enum, default_value_t = Mode::Legacy, env = "BUSFACTOR_MODE")]
+    mode: Mode,
     #[command(subcommand)]
     command: Command,
 }
@@ -51,6 +57,20 @@ enum Command {
     /// Write a repository's history as Gitana's repo_data.json, for checking
     /// against the old tool.
     Export(ExportArgs),
+    /// Go from legacy to fixed mode one correction at a time and print, as
+    /// Markdown, how many results each correction changes. Ignores --mode.
+    Evaluate(EvaluateArgs),
+}
+
+#[derive(Debug, Args)]
+struct EvaluateArgs {
+    #[command(flatten)]
+    source: SourceArgs,
+    #[command(flatten)]
+    metric: MetricArgs,
+    /// List up to this many changed results per step and level.
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    examples: usize,
 }
 
 #[derive(Debug, Args)]
@@ -100,8 +120,9 @@ struct SourceArgs {
     #[arg(value_name = "URL_OR_PATH", env = "BUSFACTOR_REPO")]
     source: String,
     /// Ref to analyze: a remote-tracking branch like origin/main, or a tag
-    /// [default: origin/HEAD's target]. When cloning origin/<branch>, only
-    /// that branch is fetched, with the tags in its history.
+    /// [default: origin/HEAD's target]. In fixed mode any revision, such as
+    /// a local branch or a commit [default: HEAD]. When cloning
+    /// origin/<branch>, only that branch is fetched.
     #[arg(long = "ref", value_name = "REF", env = "BUSFACTOR_REF")]
     reference: Option<String>,
     /// Clone only this many commits of each ref (URLs only).
@@ -134,6 +155,36 @@ struct OutputArgs {
     output: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Mode {
+    Legacy,
+    Fixed,
+}
+
+impl Mode {
+    fn compat(self) -> Compat {
+        match self {
+            Mode::Legacy => Compat::LEGACY,
+            Mode::Fixed => Compat::FIXED,
+        }
+    }
+
+    fn refs(self) -> Refs {
+        match self {
+            Mode::Legacy => Refs::All,
+            Mode::Fixed => Refs::One,
+        }
+    }
+
+    /// The history to compute from, by Gitana's rules or git's.
+    fn resolve(self, raw: &RawHistory) -> History {
+        match self {
+            Mode::Legacy => resolve_legacy(raw),
+            Mode::Fixed => history::resolve(raw),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MetricArg {
     LastChange,
@@ -154,14 +205,14 @@ impl From<MetricArg> for Strategy {
 }
 
 impl MetricArgs {
-    fn params(&self) -> Params {
+    fn params(&self, mode: Mode) -> Params {
         Params {
             strategy: self.metric.into(),
             thresholds: Thresholds {
                 primary: self.primary,
                 secondary: self.secondary,
             },
-            ..Params::default()
+            compat: mode.compat(),
         }
     }
 }
@@ -189,11 +240,13 @@ fn main() -> Result<()> {
         })
         .init();
     let ui = Ui { quiet: cli.quiet };
+    let mode = cli.mode;
     match cli.command {
-        Command::Analyze(args) => analyze(args, &ui),
-        Command::Compute(args) => compute(args),
-        Command::Export(args) => export(args, &ui),
+        Command::Analyze(args) => analyze(args, mode, &ui),
+        Command::Compute(args) => compute(args, mode),
+        Command::Export(args) => export(args, mode, &ui),
         Command::Report(args) => write_report(args),
+        Command::Evaluate(args) => run_evaluation(args, &ui),
     }
 }
 
@@ -265,55 +318,82 @@ fn seconds(since: Instant) -> String {
 }
 
 /// Clones when the source is a URL, then reads the history.
-fn read_source(args: &SourceArgs, ui: &Ui) -> Result<RawHistory> {
+fn read_source(args: &SourceArgs, mode: Mode, ui: &Ui) -> Result<RawHistory> {
+    let repo = open_source(args, mode == Mode::Legacy, ui)?;
+    read_history(&repo.path, args.reference.as_deref(), mode.refs(), ui)
+}
+
+/// A repository on disk: a local one, or a clone that is removed on drop
+/// unless `--clone-dir` named its place.
+struct Repo {
+    path: PathBuf,
+    _temp: Option<tempfile::TempDir>,
+}
+
+/// The local repository, or a clone of the URL; `tags` fetches tags too.
+fn open_source(args: &SourceArgs, tags: bool, ui: &Ui) -> Result<Repo> {
     let local = Path::new(&args.source);
-    let _temp;
-    let repo: PathBuf = if local.exists() {
+    if local.exists() {
         if args.depth.is_some() {
             bail!(
                 "--depth needs a URL; to clone a local repository use file://{}",
                 local.canonicalize()?.display()
             );
         }
-        local.to_owned()
-    } else {
-        let dest = match &args.clone_dir {
-            Some(dir) => dir.clone(),
-            None => {
-                _temp = tempfile::Builder::new()
-                    .prefix("busfactor-rs-")
-                    .tempdir()
-                    .context("creating a temporary directory")?;
-                _temp.path().join("repo")
-            }
-        };
-        let options = CloneOptions {
-            branch: args
-                .reference
-                .as_deref()
-                .and_then(|r| r.strip_prefix("origin/"))
-                .map(str::to_owned),
-            depth: args.depth,
-        };
-        let started = Instant::now();
-        let spinner = ui.spinner(format!("Cloning {}", args.source));
-        let cloned = busfactor_rs_git::clone(&args.source, &dest, &options);
-        spinner.finish_and_clear();
-        cloned?;
-        info!("Cloned {} in {}", args.source, seconds(started));
-        dest
+        return Ok(Repo {
+            path: local.to_owned(),
+            _temp: None,
+        });
+    }
+    let (path, temp) = match &args.clone_dir {
+        Some(dir) => (dir.clone(), None),
+        None => {
+            let temp = tempfile::Builder::new()
+                .prefix("busfactor-rs-")
+                .tempdir()
+                .context("creating a temporary directory")?;
+            // The directory name becomes the project name.
+            (temp.path().join(repo_name(&args.source)), Some(temp))
+        }
     };
+    let options = CloneOptions {
+        branch: args
+            .reference
+            .as_deref()
+            .and_then(|r| r.strip_prefix("origin/"))
+            .map(str::to_owned),
+        depth: args.depth,
+        tags,
+    };
+    let started = Instant::now();
+    let spinner = ui.spinner(format!("Cloning {}", args.source));
+    let cloned = busfactor_rs_git::clone(&args.source, &path, &options);
+    spinner.finish_and_clear();
+    cloned?;
+    info!("Cloned {} in {}", args.source, seconds(started));
+    Ok(Repo { path, _temp: temp })
+}
 
+/// The repository's name in a URL: its last path segment without `.git`.
+fn repo_name(url: &str) -> &str {
+    let last = url
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or_default();
+    match last.strip_suffix(".git").unwrap_or(last) {
+        "" => "repo",
+        name => name,
+    }
+}
+
+fn read_history(repo: &Path, reference: Option<&str>, refs: Refs, ui: &Ui) -> Result<RawHistory> {
     let started = Instant::now();
     let bar = ui.bar("Reading commits");
-    let raw = busfactor_rs_git::extract_with_progress(
-        &repo,
-        args.reference.as_deref(),
-        &mut |done, total| {
-            bar.set_length(total as u64);
-            bar.set_position(done as u64);
-        },
-    );
+    let raw = busfactor_rs_git::extract_with_progress(repo, reference, refs, &mut |done, total| {
+        bar.set_length(total as u64);
+        bar.set_position(done as u64);
+    });
     bar.finish_and_clear();
     let raw = raw?;
     info!(
@@ -326,11 +406,7 @@ fn read_source(args: &SourceArgs, ui: &Ui) -> Result<RawHistory> {
     Ok(raw)
 }
 
-fn write_results(
-    history: &busfactor_rs_core::history::History,
-    params: &Params,
-    output: &Path,
-) -> Result<()> {
+fn write_results(history: &History, params: &Params, output: &Path) -> Result<()> {
     let results = metric::compute(history, params);
     fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
     let files = legacy::output_files(history, &results);
@@ -380,25 +456,59 @@ fn write_report(args: ReportArgs) -> Result<()> {
     Ok(())
 }
 
-fn analyze(args: AnalyzeArgs, ui: &Ui) -> Result<()> {
-    let raw = read_source(&args.source, ui)?;
-    let history = legacy::resolve(&raw);
-    write_results(&history, &args.metric.params(), &args.output.output)
+fn analyze(args: AnalyzeArgs, mode: Mode, ui: &Ui) -> Result<()> {
+    let raw = read_source(&args.source, mode, ui)?;
+    let history = mode.resolve(&raw);
+    write_results(&history, &args.metric.params(mode), &args.output.output)
 }
 
-fn compute(args: ComputeArgs) -> Result<()> {
+/// Gitana's file set and identities are taken as they are; `--mode fixed`
+/// changes only how the metric counts.
+fn compute(args: ComputeArgs, mode: Mode) -> Result<()> {
     let text = fs::read_to_string(&args.legacy_json)
         .with_context(|| format!("reading {}", args.legacy_json.display()))?;
     let history = legacy::read_repo_data(&text)
         .with_context(|| format!("parsing {}", args.legacy_json.display()))?;
     drop(text);
-    write_results(&history, &args.metric.params(), &args.output.output)
+    write_results(&history, &args.metric.params(mode), &args.output.output)
 }
 
-fn export(args: ExportArgs, ui: &Ui) -> Result<()> {
-    let raw = read_source(&args.source, ui)?;
-    let history = legacy::resolve(&raw);
-    let text = legacy::write_repo_data(&history, &Compat::LEGACY);
+/// Gitana's history, with a warning where its export would have stopped.
+fn resolve_legacy(raw: &RawHistory) -> History {
+    let (history, stop) = legacy::resolve_with_stop(raw);
+    if let Some(stop) = stop {
+        warn!(
+            "Warning: stopped at {} after {} files, as Gitana's export did: commit {} has an \
+             author or committer without email. --mode fixed reads every file.",
+            stop.file,
+            history.files.len(),
+            &stop.commit[..stop.commit.len().min(10)],
+        );
+    }
+    history
+}
+
+fn run_evaluation(args: EvaluateArgs, ui: &Ui) -> Result<()> {
+    let repo = open_source(&args.source, true, ui)?;
+    let reference = args.source.reference.as_deref();
+    let all = read_history(&repo.path, reference, Refs::All, ui)?;
+    // The same ref, read alone.
+    let analyzed = all.ref_name(all.reference).to_owned();
+    let one = read_history(&repo.path, Some(&analyzed), Refs::One, ui)?;
+    let text = evaluate::run(
+        &resolve_legacy(&all),
+        &history::resolve(&one),
+        &args.metric.params(Mode::Legacy),
+        args.examples,
+    );
+    print!("{text}");
+    Ok(())
+}
+
+fn export(args: ExportArgs, mode: Mode, ui: &Ui) -> Result<()> {
+    let raw = read_source(&args.source, mode, ui)?;
+    let history = mode.resolve(&raw);
+    let text = legacy::write_repo_data(&history, &mode.compat());
     fs::write(&args.legacy_json, text)
         .with_context(|| format!("writing {}", args.legacy_json.display()))?;
     info!(
@@ -407,4 +517,21 @@ fn export(args: ExportArgs, ui: &Ui) -> Result<()> {
         args.legacy_json.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_name;
+
+    #[test]
+    fn repo_names_from_urls() {
+        assert_eq!(
+            repo_name("https://github.com/pytest-dev/pytest.git"),
+            "pytest"
+        );
+        assert_eq!(repo_name("https://github.com/django/django/"), "django");
+        assert_eq!(repo_name("git@github.com:org/tool.git"), "tool");
+        assert_eq!(repo_name("file:///srv/mirrors/x.git"), "x");
+        assert_eq!(repo_name("file:///"), "repo");
+    }
 }

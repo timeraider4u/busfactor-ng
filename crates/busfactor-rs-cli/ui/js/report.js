@@ -61,7 +61,7 @@ export function mount(page, model) {
   $("project").textContent = model.project;
   $("settings").innerHTML = renderSettings(model);
   $("summary").innerHTML = renderSummary(model);
-  $("legend").innerHTML = renderLegend();
+  $("legend").innerHTML = renderLegend(model.files.some((f) => f.bus_factor.length === 0));
   for (const k of KINDS) {
     $(k.key + "-count").textContent = model[k.key] ? model[k.key].length : "–";
   }

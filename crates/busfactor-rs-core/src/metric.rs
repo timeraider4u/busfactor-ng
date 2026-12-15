@@ -3,7 +3,7 @@
 //!
 //! Where the old tool's output depended on Python 2 dict order (ties), this
 //! code sorts ties by name. Where it crashed (no author reaches a fixed X),
-//! the bus factor is empty (D4).
+//! the bus factor is empty (D4). Legacy quirks follow [`Compat`].
 
 use indexmap::{IndexMap, IndexSet};
 
@@ -167,11 +167,11 @@ fn runs<'a>(
 }
 
 /// Percentages rounded to 2 decimals, highest first, ties by name.
-fn percentages<'a>(weights: &Weights<'a>) -> Vec<(&'a str, f64)> {
+fn percentages<'a>(weights: &Weights<'a>, compat: &Compat) -> Vec<(&'a str, f64)> {
     let total: f64 = weights.values().sum();
     let mut shares: Vec<(&str, f64)> = weights
         .iter()
-        .map(|(&author, &w)| (author, round_py27(w / total * 100.0, 2)))
+        .map(|(&author, &w)| (author, compat.round(w / total * 100.0)))
         .collect();
     shares.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     shares
@@ -179,13 +179,17 @@ fn percentages<'a>(weights: &Weights<'a>) -> Vec<(&'a str, f64)> {
 
 /// The bus factor of one artifact: primary experts (at or above X), then
 /// everyone at or above Y × the primary experts' mean percentage.
-pub fn bus_factor<'a>(weights: &Weights<'a>, thresholds: &Thresholds) -> Vec<(&'a str, f64)> {
+pub fn bus_factor<'a>(
+    weights: &Weights<'a>,
+    thresholds: &Thresholds,
+    compat: &Compat,
+) -> Vec<(&'a str, f64)> {
     if weights.is_empty() {
         return Vec::new();
     }
-    let shares = percentages(weights);
+    let shares = percentages(weights, compat);
     let x = thresholds.primary.unwrap_or(1.0 / weights.len() as f64);
-    let primary_threshold = round_py27(x * 100.0, 2);
+    let primary_threshold = compat.round(x * 100.0);
     let primary: Vec<f64> = shares
         .iter()
         .map(|s| s.1)
@@ -195,7 +199,7 @@ pub fn bus_factor<'a>(weights: &Weights<'a>, thresholds: &Thresholds) -> Vec<(&'
         return Vec::new();
     }
     let mean = primary.iter().sum::<f64>() / primary.len() as f64;
-    let threshold = round_py27(mean * thresholds.secondary, 2);
+    let threshold = compat.round(mean * thresholds.secondary);
     shares
         .into_iter()
         .take_while(|s| s.1 >= threshold)
@@ -228,12 +232,16 @@ fn accumulate<'a, K: std::hash::Hash + Eq>(
     }
 }
 
-fn groups<K: AsRef<str>>(groups: IndexMap<K, Weights<'_>>, thresholds: &Thresholds) -> Vec<Group> {
+fn groups<K: AsRef<str>>(
+    groups: IndexMap<K, Weights<'_>>,
+    thresholds: &Thresholds,
+    compat: &Compat,
+) -> Vec<Group> {
     groups
         .iter()
         .map(|(name, weights)| Group {
             name: name.as_ref().to_owned(),
-            bus_factor: experts(&bus_factor(weights, thresholds)),
+            bus_factor: experts(&bus_factor(weights, thresholds, compat)),
         })
         .collect()
 }
@@ -253,13 +261,13 @@ pub fn compute(history: &History, params: &Params) -> Results {
     let mut refs: IndexMap<&str, Weights> = IndexMap::new();
     let mut relevance = Weights::new();
     let mut users: IndexSet<&str> = IndexSet::new();
-    let mut ext_counts: IndexMap<&str, usize> = IndexMap::new();
+    let mut ext_counts: IndexMap<String, usize> = IndexMap::new();
 
-    let identities = compat.identities(&history.commits);
+    let identities = compat.identities(history);
     for file in &history.files {
         let mut authors = Vec::new();
         for change in &file.changes {
-            let [author, committer] = identities[change.commit as usize];
+            let [author, committer] = &identities[change.commit as usize];
             users.insert(&author.name);
             if compat.committers_are_users {
                 users.insert(&committer.name);
@@ -268,9 +276,16 @@ pub fn compute(history: &History, params: &Params) -> Results {
             authors.extend(std::iter::repeat_n(author.name.as_str(), n));
         }
         let ext = file.extension();
-        *ext_counts.entry(ext).or_default() += 1;
+        let ext_key = ext.rsplit('.').next().unwrap_or(ext).to_lowercase();
+        let counted = if compat.raw_extension_relevance {
+            ext.to_owned()
+        } else {
+            ext_key.clone()
+        };
+        *ext_counts.entry(counted).or_default() += 1;
 
-        let file_bus_factor = bus_factor(&knowledge(*strategy, &authors, compat), thresholds);
+        let file_bus_factor =
+            bus_factor(&knowledge(*strategy, &authors, compat), thresholds, compat);
 
         let mut file_dirs = file.dirs();
         if file_dirs.is_empty() {
@@ -279,11 +294,6 @@ pub fn compute(history: &History, params: &Params) -> Results {
         for dir in file_dirs {
             accumulate(&mut dirs, dir, &file_bus_factor);
         }
-        let ext_key = if compat.exts_lowercase_last_segment {
-            ext.rsplit('.').next().unwrap_or(ext).to_lowercase()
-        } else {
-            ext.to_owned()
-        };
         accumulate(&mut exts, ext_key, &file_bus_factor);
         accumulate(&mut refs, reference, &file_bus_factor);
         for &(author, knowledge) in &file_bus_factor {
@@ -294,11 +304,11 @@ pub fn compute(history: &History, params: &Params) -> Results {
 
     Results {
         files,
-        dirs: groups(dirs, thresholds),
-        exts: groups(exts, thresholds),
-        refs: groups(refs, thresholds),
-        users: user_shares(&relevance, &users, thresholds),
-        top_extensions: top_extensions(&ext_counts, history.files.len()),
+        dirs: groups(dirs, thresholds, compat),
+        exts: groups(exts, thresholds, compat),
+        refs: groups(refs, thresholds, compat),
+        users: user_shares(&relevance, &users, thresholds, compat),
+        top_extensions: top_extensions(&ext_counts, history.files.len(), compat),
     }
 }
 
@@ -306,8 +316,9 @@ fn user_shares(
     relevance: &Weights,
     users: &IndexSet<&str>,
     thresholds: &Thresholds,
+    compat: &Compat,
 ) -> Vec<UserShare> {
-    let in_bus_factor: IndexSet<&str> = bus_factor(relevance, thresholds)
+    let in_bus_factor: IndexSet<&str> = bus_factor(relevance, thresholds, compat)
         .into_iter()
         .map(|(author, _)| author)
         .collect();
@@ -318,7 +329,7 @@ fn user_shares(
         .into_iter()
         .map(|(name, r)| UserShare {
             name: name.to_owned(),
-            knowledge: Some(round_py27(r / total * 100.0, 2)),
+            knowledge: Some(compat.round(r / total * 100.0)),
             in_bus_factor: in_bus_factor.contains(name),
         })
         .collect();
@@ -336,15 +347,19 @@ fn user_shares(
     shares
 }
 
-fn top_extensions(counts: &IndexMap<&str, usize>, file_count: usize) -> Vec<ExtensionShare> {
-    let mut ranked: Vec<(&str, usize)> = counts.iter().map(|(&e, &n)| (e, n)).collect();
+fn top_extensions(
+    counts: &IndexMap<String, usize>,
+    file_count: usize,
+    compat: &Compat,
+) -> Vec<ExtensionShare> {
+    let mut ranked: Vec<(&str, usize)> = counts.iter().map(|(e, &n)| (e.as_str(), n)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     ranked
         .into_iter()
         .take(3)
         .map(|(name, n)| ExtensionShare {
             name: name.to_owned(),
-            percentage: round_py27(n as f64 / file_count as f64 * 100.0, 2),
+            percentage: compat.round(n as f64 / file_count as f64 * 100.0),
         })
         .collect()
 }
@@ -367,6 +382,49 @@ pub fn round_py27(x: f64, digits: u32) -> f64 {
     format!("{x:.prec$}", prec = digits as usize)
         .parse()
         .expect("formatted float parses")
+}
+
+/// `round(x, digits)` on the decimal people read: the shortest decimal that
+/// converts back to `x`, rounded half away from zero, returned as the
+/// nearest `f64`. 5.265 gives 5.27, where [`round_py27`] gives 5.26.
+pub fn round_decimal(x: f64, digits: u32) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    // `Display` for f64 prints the shortest round-trip digits, never in
+    // exponent notation.
+    let shown = format!("{}", x.abs());
+    let (int, frac) = shown.split_once('.').unwrap_or((&shown, ""));
+    let digits = digits as usize;
+    if frac.len() <= digits {
+        return x;
+    }
+    let mut kept: Vec<u8> = int.bytes().chain(frac.bytes().take(digits)).collect();
+    if frac.as_bytes()[digits] >= b'5' {
+        // Carry through the kept digits.
+        let mut i = kept.len();
+        loop {
+            if i == 0 {
+                kept.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if kept[i] == b'9' {
+                kept[i] = b'0';
+            } else {
+                kept[i] += 1;
+                break;
+            }
+        }
+    }
+    let split = kept.len() - digits;
+    let text = format!(
+        "{}.{}",
+        std::str::from_utf8(&kept[..split]).expect("ASCII digits"),
+        std::str::from_utf8(&kept[split..]).expect("ASCII digits")
+    );
+    let rounded: f64 = text.parse().expect("digits parse");
+    rounded.copysign(x)
 }
 
 /// `e` such that the lowest set bit of the finite, non-zero `x` is `2^e`.
@@ -400,6 +458,24 @@ mod tests {
         assert_eq!(round_py27(1.0 / 3.0 * 100.0, 2), 33.33);
         assert_eq!(round_py27(200.0 / 3.0, 2), 66.67);
         assert_eq!(round_py27(100.0, 2), 100.0);
+    }
+
+    #[test]
+    fn decimal_rounding_uses_the_shown_digits() {
+        assert_eq!(round_decimal(5.265, 2), 5.27);
+        assert_eq!(round_decimal(2.675, 2), 2.68);
+        assert_eq!(round_decimal(0.125, 2), 0.13);
+        assert_eq!(round_decimal(-0.125, 2), -0.13);
+        assert_eq!(round_decimal(99.995, 2), 100.0);
+        assert_eq!(round_decimal(9.999, 2), 10.0);
+        assert_eq!(round_decimal(1.0 / 3.0 * 100.0, 2), 33.33);
+        assert_eq!(round_decimal(200.0 / 3.0, 2), 66.67);
+        assert_eq!(round_decimal(12.0, 2), 12.0);
+        assert_eq!(round_decimal(1e-9, 2), 0.0);
+        assert_eq!(round_decimal(2.5, 0), 3.0);
+        let fixed = Compat::FIXED;
+        assert_eq!(fixed.round(5.265), 5.27);
+        assert_eq!(Compat::LEGACY.round(5.265), 5.26);
     }
 
     const LEGACY: Compat = Compat::LEGACY;
@@ -456,20 +532,20 @@ mod tests {
         let w = weights(&[("A", 6.0), ("B", 3.0), ("C", 1.0)]);
         // X = 1/3 → 33.33: only A (60) is primary; Y × 60 = 30 adds B.
         assert_eq!(
-            bus_factor(&w, &Thresholds::default()),
+            bus_factor(&w, &Thresholds::default(), &LEGACY),
             [("A", 60.0), ("B", 30.0)]
         );
         let strict = Thresholds {
             primary: None,
             secondary: 1.0,
         };
-        assert_eq!(bus_factor(&w, &strict), [("A", 60.0)]);
+        assert_eq!(bus_factor(&w, &strict, &LEGACY), [("A", 60.0)]);
         let low_x = Thresholds {
             primary: Some(0.1),
             secondary: 0.5,
         };
         // Primary A, B, C (mean 33.33) → threshold 16.67.
-        assert_eq!(bus_factor(&w, &low_x), [("A", 60.0), ("B", 30.0)]);
+        assert_eq!(bus_factor(&w, &low_x, &LEGACY), [("A", 60.0), ("B", 30.0)]);
     }
 
     #[test]
@@ -479,15 +555,15 @@ mod tests {
             primary: Some(0.9),
             secondary: 0.5,
         };
-        assert!(bus_factor(&w, &t).is_empty());
-        assert!(bus_factor(&Weights::new(), &Thresholds::default()).is_empty());
+        assert!(bus_factor(&w, &t, &LEGACY).is_empty());
+        assert!(bus_factor(&Weights::new(), &Thresholds::default(), &LEGACY).is_empty());
     }
 
     #[test]
     fn ties_are_ordered_by_name() {
         let w = weights(&[("B", 1.0), ("A", 1.0)]);
         assert_eq!(
-            bus_factor(&w, &Thresholds::default()),
+            bus_factor(&w, &Thresholds::default(), &LEGACY),
             [("A", 50.0), ("B", 50.0)]
         );
     }
@@ -583,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn exts_group_by_lowercased_last_segment_in_legacy_mode() {
+    fn extension_relevance_lowercases_only_in_fixed_mode() {
         let mut b = HistoryBuilder::new("demo", "main");
         let c = b
             .commit_id(Commit {
@@ -606,9 +682,10 @@ mod tests {
         let h = b.build();
         let mut params = Params::default();
         assert_eq!(compute(&h, &params).exts.len(), 1);
-        params.compat.exts_lowercase_last_segment = false;
-        assert_eq!(compute(&h, &params).exts.len(), 2);
-        // extension_relevance always keeps the raw extension.
+        // extension_relevance keeps the raw extension in legacy mode.
         assert_eq!(compute(&h, &params).top_extensions.len(), 2);
+        params.compat.raw_extension_relevance = false;
+        assert_eq!(compute(&h, &params).exts.len(), 1);
+        assert_eq!(compute(&h, &params).top_extensions.len(), 1);
     }
 }

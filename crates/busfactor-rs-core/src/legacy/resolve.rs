@@ -24,13 +24,26 @@ struct GitanaFile {
     renamed_from: Vec<(usize, usize)>,
 }
 
+/// Where Gitana's export stopped: the first file whose history holds a
+/// commit whose author or committer got no user id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportStop {
+    pub file: String,
+    pub commit: String,
+}
+
 /// Applies Gitana's rules to a raw history.
+pub fn resolve(raw: &RawHistory) -> History {
+    resolve_with_stop(raw).0
+}
+
+/// [`resolve`], and where Gitana's export stopped early, if it did.
 ///
 /// Files keep the order in which their paths first appear, oldest commit
 /// first; Gitana's order (MySQL ids from parallel imports per ref) is close
 /// to that. Paths are compared case-sensitively; Gitana's MySQL collation
 /// would merge paths that differ only in case.
-pub fn resolve(raw: &RawHistory) -> History {
+pub fn resolve_with_stop(raw: &RawHistory) -> (History, Option<ExportStop>) {
     let mut files: IndexMap<&str, GitanaFile> = IndexMap::new();
     let mut renamed_away: HashSet<usize> = HashSet::new();
 
@@ -99,6 +112,7 @@ pub fn resolve(raw: &RawHistory) -> History {
         .collect();
 
     let in_ref = |ci: usize| raw.commits[ci].refs.contains(&raw.reference);
+    let mut stop = None;
     for (fid, (path, file)) in files.iter().enumerate() {
         if renamed_away.contains(&fid)
             || !file.mods.iter().any(|&(ci, _)| in_ref(ci))
@@ -107,10 +121,15 @@ pub fn resolve(raw: &RawHistory) -> History {
             continue;
         }
         let chain = rename_chain(&files, fid, &in_ref);
-        if chain
+        let null = chain
             .iter()
-            .any(|&id| files[id].mods.iter().any(|&(ci, _)| null_user[ci]))
-        {
+            .flat_map(|&id| &files[id].mods)
+            .find(|&&(ci, _)| null_user[ci]);
+        if let Some(&(ci, _)) = null {
+            stop = Some(ExportStop {
+                file: (*path).to_owned(),
+                commit: raw.commits[ci].commit.sha.clone(),
+            });
             break;
         }
         let mut changes = Vec::new();
@@ -135,7 +154,7 @@ pub fn resolve(raw: &RawHistory) -> History {
         });
         builder.add_file(*path, changes);
     }
-    builder.build()
+    (builder.build(), stop)
 }
 
 fn add_mod<'a>(
@@ -239,6 +258,7 @@ mod tests {
                 })
                 .collect(),
             mailmap: None,
+            tip_files: Vec::new(),
         }
     }
 

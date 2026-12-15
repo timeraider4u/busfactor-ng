@@ -11,13 +11,9 @@ factor).
 Unlike the old tool it needs no Python 2.7 GUI, no Gitana and no MySQL: it
 reads the git history directly with gitoxide, from a local path or a clone of a
 URL, and writes the old tool's JSON files plus one self-contained
-`report.html`. Its numbers match the old tool's exactly.
-
-```bash
-busfactor-rs analyze -o out/ https://github.com/pytest-dev/pytest.git
-busfactor-rs compute ...   # from Gitana's repo_data.json instead of git
-busfactor-rs export ...    # a repository's history as Gitana's repo_data.json
-```
+`report.html`. By default its numbers match the old tool's exactly;
+`--mode fixed` corrects the old tool's quirks and analyzes one ref instead
+(see [fixed mode](./docs/fixed-mode.md)).
 
 The rewrite follows the [migration plan](./docs/migration-plan.md).
 
@@ -39,6 +35,61 @@ instead.
 Crates live in `crates/`: `busfactor-rs-core` (metric core, no I/O,
 WebAssembly-safe), `busfactor-rs-git` (git history extraction) and
 `busfactor-rs-cli` (the `busfactor-rs` binary).
+
+## Run busfactor-rs
+```bash
+# Clone a URL into a temporary directory and analyze its default branch
+busfactor-rs analyze -o out/ https://github.com/pytest-dev/pytest.git
+# Same depth and branch as the old tool's pytest baseline, weighted metric
+busfactor-rs analyze -o out/ --depth 500 --ref origin/9.2.x \
+    --metric weighted-distinct-changes https://github.com/pytest-dev/pytest.git
+# A local repository, read in place, with the old tool's quirks corrected
+busfactor-rs --mode fixed analyze -o out/ path/to/repo
+# Open the result
+xdg-open out/report.html
+```
+
+### Commands
+| Command | Reads | Writes |
+| --- | --- | --- |
+| `analyze <URL_OR_PATH> -o DIR` | a git repository | the old tool's JSON files and `report.html` in DIR |
+| `compute --legacy-json FILE -o DIR` | Gitana's `repo_data.json` | the same as `analyze` |
+| `report DIR [-o FILE]` | a directory of the old tool's JSON files, such as its own output | `report.html` (default: in DIR) |
+| `export <URL_OR_PATH> --legacy-json FILE` | a git repository | its history as Gitana's `repo_data.json` |
+| `evaluate <URL_OR_PATH>` | a git repository | Markdown on stdout: what each fixed-mode correction changes |
+
+The JSON files keep the old tool's names and format: `files.json`,
+`dirs.json`, `exts.json`, `user_relevance.json`, `extension_relevance.json`,
+`project_info.json` and `.references.json`.
+
+### Options
+| Option | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--mode legacy\|fixed` | `BUSFACTOR_MODE` | `legacy` | `legacy` gives the old tool's numbers exactly; `fixed` corrects its quirks and reads one ref ([fixed mode](./docs/fixed-mode.md)) |
+| `--metric M` | `BUSFACTOR_METRIC` | `last-change` | How changes turn into knowledge: `last-change`, `multiple-changes`, `distinct-changes` or `weighted-distinct-changes` |
+| `-x, --primary X` | `BUSFACTOR_X` | 1/D | Share (0–1) an author needs to be a primary expert; D is the number of authors of the file, directory or extension |
+| `-y, --secondary Y` | `BUSFACTOR_Y` | `0.5` | Share (0–1) of the primary experts' mean an author needs to be in the bus factor |
+| `-o, --output DIR` | `BUSFACTOR_OUTPUT` | – | Output directory, created if missing |
+| `<URL_OR_PATH>` | `BUSFACTOR_REPO` | – | `https://`, `ssh://` or `file://` URL to clone, or a local repository read in place |
+| `--ref REF` | `BUSFACTOR_REF` | legacy: `origin/HEAD`'s target; fixed: `HEAD` | Ref to analyze. Legacy takes a remote-tracking branch (`origin/main`) or a tag, and reads all branches and tags as the old tool did. Fixed takes any revision. Cloning with `--ref origin/<branch>` fetches only that branch |
+| `--depth N` | `BUSFACTOR_DEPTH` | full history | Clone only N commits per ref (URLs only) |
+| `--clone-dir DIR` | `BUSFACTOR_CLONE_DIR` | a temporary directory | Keep the clone in this new directory |
+| `--legacy-json FILE` | `BUSFACTOR_LEGACY_JSON` | – | `compute`: Gitana's file to read; `export`: the file to write |
+| `--examples N` | – | `3` | `evaluate`: changed results listed per step and level |
+| `--env-file FILE` | `BUSFACTOR_ENV_FILE` | `./.env` if present | Read settings from this file |
+| `-q, --quiet` | – | off | Print only errors (no progress) |
+
+Settings can also go in a `.env` file of `BUSFACTOR_*` lines. The command
+line wins over the environment, the environment over `.env`:
+```bash
+# .env
+BUSFACTOR_MODE=fixed
+BUSFACTOR_METRIC=distinct-changes
+BUSFACTOR_OUTPUT=out
+```
+
+`busfactor-rs --help` and `busfactor-rs <command> --help` show the same
+options.
 
 ## Old tools
 Checked out next to the code for reference (git-ignored, clone them yourself):

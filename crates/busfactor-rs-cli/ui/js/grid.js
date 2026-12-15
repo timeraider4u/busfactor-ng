@@ -31,9 +31,14 @@ export function renderGrid(items, removed) {
     const n = remaining(item, removed).length;
     const x = (i % cols) * step;
     const y = Math.floor(i / cols) * step;
+    // Fixed mode lists files without a change in the history read (beyond
+    // a shallow clone's depth): their bus factor is unknown.
+    const unknown = item.bus_factor.length === 0;
+    const cls = unknown ? "unknown" : sizeClass(n);
+    const what = unknown ? "no change in the history read" : `bus factor ${n}`;
     return (
-      `<rect class="cell ${sizeClass(n)}" data-i="${i}" x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="1.5">` +
-      `<title>${esc(itemName(item))} · bus factor ${n}</title></rect>`
+      `<rect class="cell ${cls}" data-i="${i}" x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="1.5">` +
+      `<title>${esc(itemName(item))} · ${what}</title></rect>`
     );
   });
   return (
@@ -43,12 +48,12 @@ export function renderGrid(items, removed) {
   );
 }
 
-/** The colour key for the grids. */
-export function renderLegend() {
-  const entry = (n, text) =>
-    `<span><svg viewBox="0 0 10 10" aria-hidden="true"><rect class="cell ${sizeClass(n)}" width="10" height="10" rx="1.5"/></svg>${text}</span>`;
+/** The colour key for the grids; `unknown` adds elements without history. */
+export function renderLegend(unknown) {
+  const entry = (cls, text) =>
+    `<span><svg viewBox="0 0 10 10" aria-hidden="true"><rect class="cell ${cls}" width="10" height="10" rx="1.5"/></svg>${text}</span>`;
   return (
-    `<div class="legend">Bus factor: ${entry(1, "1")}${entry(2, "2")}${entry(3, "3 or more")}` +
-    `${entry(0, "nobody left")}</div>`
+    `<div class="legend">Bus factor: ${entry("bf1", "1")}${entry("bf2", "2")}${entry("bf3", "3 or more")}` +
+    `${entry("bf0", "nobody left")}${unknown ? entry("unknown", "no change in the history read") : ""}</div>`
   );
 }

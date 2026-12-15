@@ -3,8 +3,11 @@
 //! repository's `.mailmap` text (D17, D19).
 //!
 //! The metric never reads Gitana's format; `legacy` converts it into this
-//! model. `busfactor-rs-git` reports what git says as a [`RawHistory`], and
-//! `legacy::resolve` turns that into a `History` by Gitana's rules.
+//! model. `busfactor-rs-git` reports what git says as a [`RawHistory`];
+//! `legacy::resolve` turns that into a `History` by Gitana's rules, and
+//! [`resolve`] by git's (fixed mode).
+
+use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -87,6 +90,10 @@ pub struct RawHistory {
     /// Oldest first.
     pub commits: Vec<RawCommit>,
     pub mailmap: Option<String>,
+    /// Every path in the tree of the analyzed ref's tip, sorted: what fixed
+    /// mode analyzes.
+    #[serde(default)]
+    pub tip_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +248,63 @@ impl HistoryBuilder {
     }
 }
 
+/// The history of the files at the analyzed ref's tip, as git shows it
+/// (fixed mode): every file in the tip's tree, each with the commits of
+/// the ref that added, changed or renamed it, following renames back like
+/// `git log --follow`.
+///
+/// Commits are walked newest first. A file's history starts at the commit
+/// that added its path, or renamed another path to it; from there the old
+/// path is followed. A file without a change among the commits (untouched
+/// since a shallow boundary) keeps an empty change list. Every change is
+/// in the one ref of a fixed-mode history.
+pub fn resolve(raw: &RawHistory) -> History {
+    let mut builder = HistoryBuilder::new(&raw.project, raw.ref_name(raw.reference));
+    let ref_ids: Vec<RefId> = raw.refs.iter().map(|r| builder.ref_id(r)).collect();
+    for commit in &raw.commits {
+        builder
+            .commit_id(commit.commit.clone())
+            .expect("raw commits have unique shas");
+    }
+    builder.mailmap(raw.mailmap.clone());
+
+    let mut changes: Vec<Vec<Change>> = vec![Vec::new(); raw.tip_files.len()];
+    // Path → the tip file whose history it holds at this point of the walk.
+    let mut tracked: HashMap<&str, usize> = raw
+        .tip_files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.as_str(), i))
+        .collect();
+    for (ci, commit) in raw.commits.iter().enumerate().rev() {
+        for change in &commit.changes {
+            let Some(&file) = tracked.get(change.path.as_str()) else {
+                continue;
+            };
+            match &change.kind {
+                ChangeKind::Deleted => continue,
+                ChangeKind::Modified => {}
+                ChangeKind::Added => {
+                    tracked.remove(change.path.as_str());
+                }
+                ChangeKind::Renamed { from } => {
+                    tracked.remove(change.path.as_str());
+                    tracked.insert(from, file);
+                }
+            }
+            let refs = commit.refs.iter().map(|&r| ref_ids[r as usize]).collect();
+            changes[file].push(Change {
+                commit: ci as CommitId,
+                refs,
+            });
+        }
+    }
+    for (path, changes) in raw.tip_files.iter().zip(changes) {
+        builder.add_file(path, changes);
+    }
+    builder.build()
+}
+
 fn to_id(index: usize) -> u32 {
     u32::try_from(index).expect("more than u32::MAX refs or commits")
 }
@@ -306,5 +370,96 @@ mod tests {
         let h = b.build();
         assert_eq!(h.refs, ["main", "dev"]);
         assert_eq!(h.ref_name(h.reference), "main");
+    }
+
+    fn raw(commits: Vec<Vec<PathChange>>, tip_files: &[&str]) -> RawHistory {
+        RawHistory {
+            project: "demo".into(),
+            reference: 0,
+            refs: vec!["main".into()],
+            commits: commits
+                .into_iter()
+                .enumerate()
+                .map(|(i, changes)| {
+                    let who = Identity {
+                        name: format!("dev{i}"),
+                        email: format!("dev{i}@x"),
+                    };
+                    RawCommit {
+                        commit: Commit {
+                            sha: format!("c{i}"),
+                            author: who.clone(),
+                            committer: who,
+                            authored_date: format!("2020-01-{:02} 00:00:00", i + 1),
+                            committed_date: format!("2020-01-{:02} 00:00:00", i + 1),
+                        },
+                        refs: vec![0],
+                        root: i == 0,
+                        shallow: false,
+                        changes,
+                    }
+                })
+                .collect(),
+            mailmap: None,
+            tip_files: tip_files.iter().map(|&p| p.to_owned()).collect(),
+        }
+    }
+
+    fn change(path: &str, kind: ChangeKind, added: u32, removed: u32) -> PathChange {
+        PathChange {
+            path: path.into(),
+            kind,
+            added,
+            removed,
+        }
+    }
+
+    fn shas(h: &History) -> Vec<(&str, Vec<&str>)> {
+        h.files
+            .iter()
+            .map(|f| {
+                let shas = f
+                    .changes
+                    .iter()
+                    .map(|c| h.commit(c.commit).sha.as_str())
+                    .collect();
+                (f.path.as_str(), shas)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fixed_resolve_follows_renames_from_the_tip_tree() {
+        use ChangeKind::*;
+        let renamed = |from: &str| Renamed { from: from.into() };
+        let h = resolve(&raw(
+            vec![
+                vec![change("a.py", Added, 3, 0), change("old.txt", Added, 1, 0)],
+                vec![
+                    change("a.py", Modified, 0, 1),
+                    change("old.txt", Deleted, 0, 1),
+                ],
+                vec![change("b.py", renamed("a.py"), 2, 0)],
+                // The path a.py is reused by a new file.
+                vec![
+                    change("a.py", Added, 1, 0),
+                    change("caf\u{e9}", Added, 1, 0),
+                ],
+                vec![change("b.py", Modified, 1, 1)],
+            ],
+            &["a.py", "b.py", "caf\u{e9}", "untouched"],
+        ));
+        assert_eq!(h.project, "demo");
+        assert_eq!(
+            shas(&h),
+            [
+                ("a.py", vec!["c3"]),
+                // A change that only removes lines counts like any other.
+                ("b.py", vec!["c4", "c2", "c1", "c0"]),
+                ("caf\u{e9}", vec!["c3"]),
+                ("untouched", vec![]),
+            ]
+        );
+        assert_eq!(h.files[1].changes[0].refs, [0]);
     }
 }

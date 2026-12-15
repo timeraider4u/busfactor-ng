@@ -156,6 +156,7 @@ svg.grid { display: block; width: 100%; height: auto; }
 .bf1 { fill: var(--bf1); }
 .bf2 { fill: var(--bf2); }
 .bf3 { fill: var(--bf3); }
+.unknown { fill: var(--others); }
 .cell.related { stroke: var(--accent); stroke-width: 2; }
 .cell.selected { stroke: var(--text); stroke-width: 2.5; }
 .empty, .hint { color: var(--muted); margin: 0; }

@@ -9,6 +9,7 @@
 //! modules, and only declarations are exported.
 
 use anyhow::{Context, Result};
+use busfactor_rs_core::compat::Compat;
 use busfactor_rs_core::metric::Params;
 use minijinja::{Environment, Value, context};
 use serde_json::json;
@@ -67,6 +68,11 @@ pub fn render(project: &str, outputs: &[(&str, &str)], params: Option<&Params>) 
 fn settings(params: Option<&Params>) -> serde_json::Value {
     match params {
         Some(p) => json!({
+            "mode": match p.compat {
+                Compat::LEGACY => "legacy",
+                Compat::FIXED => "fixed",
+                _ => "custom",
+            },
             "metric": p.strategy.name(),
             "x": p.thresholds.primary,
             "y": p.thresholds.secondary,
