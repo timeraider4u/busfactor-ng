@@ -8,7 +8,7 @@
 # URL is cloned into a sub-folder of ./clones (BUSFACTOR_HOST_CLONES) and
 # read from there again after a restart, until the page's "Read again".
 services:
-  serve:
+  busfactor-rs-serve:
     build:
       context: .
       dockerfile: Containerfile
