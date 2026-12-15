@@ -140,5 +140,5 @@ cp .env.django .env
 ### Stop old busfactor GUI tool
 ```bash
 cd ./old-busfactor-podman
-./old-busfactor-podman/stop.sh
+./stop.sh
 ```
